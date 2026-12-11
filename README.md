@@ -246,7 +246,7 @@ For AWS mode, pass the storage variables and the Gemini key as runtime environme
 | Secrets Manager | `shortlistos/gemini-api-key` |
 | App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, Elastic IP `16.4.81.12`, role `shortlistos-app-role` |
 | App security group | `shortlistos-app-sg` (8000 public, 22 restricted to the operator IP) |
-| Jenkins EC2 | `Name=shortlistos-jenkins`, Jenkins LTS + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
+| Jenkins EC2 | `i-09bbaaae108b9c54b` at `http://65.1.92.30:8080`, Jenkins LTS + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
 
 Verified against the live endpoint: `/health` reports `storage_mode: aws` with the Gemini model configured; the demo role was screened with the real ADK workflow in ~25 s; the three candidates are stored in DynamoDB with their PDFs in S3 (`resumes/<job_id>/<candidate_id>.pdf`); CSV, `.ics` and Copilot all respond; and the job, candidates and counts survive a `docker restart`.
 
@@ -275,7 +275,7 @@ docker run -d --name shortlistos --restart unless-stopped -p 8000:8000 \
 
 ### Jenkins pipeline
 
-Create a Jenkins **AWS Credentials** entry with id `shortlistos-aws`, then a Pipeline job pointing at this repository (`Jenkinsfile` in SCM). The five stages are:
+Jenkins is provisioned and the pipeline job `shortlistos` exists (Pipeline script from SCM, `main`, `Jenkinsfile`) with an **AWS Credentials** entry named `shortlistos-aws`. Build **#1 is green** end to end in 2m 51s and left the app running the image it built and pushed (`shortlistos:build-1`). The five stages are:
 
 1. **Checkout** — logs the commit SHA.
 2. **Build image** — multi-stage Docker build with OCI labels.
@@ -283,7 +283,7 @@ Create a Jenkins **AWS Credentials** entry with id `shortlistos-aws`, then a Pip
 4. **Push to ECR** — resolves the account dynamically (no account id in git), creates the repo if missing, pushes `build-<n>` and `latest`.
 5. **Deploy via SSM** — renders a remote deploy script, uploads it to S3, sends an `AWS-RunShellScript` command to the instance tagged `Name=shortlistos-app`, pulls the image, fetches the Gemini secret at runtime, restarts the container, and polls `http://<instance>:8000/health` until healthy.
 
-Rollbacks are a re-run of an earlier build number; the previous image tag remains in ECR.
+Deploy via SSM reported `SSM status: Success`, and the pipeline's health check printed `Deployed: http://16.4.81.12:8000`. Rollbacks are a re-run of an earlier build number; the previous image tag remains in ECR.
 
 ---
 
@@ -305,3 +305,4 @@ Rollbacks are a re-run of an earlier build number; the previous image tag remain
 - Headless Chrome against the live API → all pages, drawers, Copilot actions and exports render with zero console errors at 1440 px and 390 px.
 - Live ADK run → `gemini-3.5-flash-lite` produced validated intake, gates, evidence, verification and action JSON; rate-limited calls fall back cleanly.
 - `docker build` → tests pass inside the image; container smoke test covers `/health`, the SPA and the full seed/screen flow.
+- `jenkins build shortlistos` → **#1 SUCCESS**: Checkout → Build image → Test → Push to ECR → Deploy via SSM, with the SSM invocation succeeding and the live health check passing afterwards.
