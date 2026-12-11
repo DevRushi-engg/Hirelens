@@ -1,0 +1,20 @@
+# Web framework (versions aligned with google-adk 2.16.x constraints)
+fastapi==0.167.0
+uvicorn[standard]==0.56.0
+python-multipart==0.0.20
+
+# Schemas & configuration
+pydantic==2.14.4
+pydantic-settings==2.16.4
+
+# Multi-agent orchestration
+google-adk==2.16.1
+
+# External services / documents
+httpx==0.29.0
+boto3==1.40.76
+pypdf==6.1.1
+fpdf2==2.8.5
+
+# Test suite
+pytest==8.3.4
