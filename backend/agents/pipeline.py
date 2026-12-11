@@ -150,9 +150,11 @@ def extract_json(raw: str) -> Any:
         text = fenced.group(1).strip()
 
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
-        pass
+        parsed = None
+    if parsed is not None:
+        return parsed
 
     start = text.find("{")
     if start == -1:
@@ -805,7 +807,7 @@ async def _run_adk_workflow(job: Job, resume_text: str, github_hint: str | None)
     async for _event in runner.run_async(
         user_id="screening", session_id=session.id, new_message=message
     ):
-        pass
+        continue
 
     final = await runner.session_service.get_session(
         app_name=APP_NAME, user_id="screening", session_id=session.id
