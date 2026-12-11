@@ -17,7 +17,6 @@ pipeline {
   agent any
 
   options {
-    timestamps()
     disableConcurrentBuilds()
     timeout(time: 30, unit: 'MINUTES')
     buildDiscarder(logRotator(numToKeepStr: '15', artifactNumToKeepStr: '5'))
@@ -172,12 +171,21 @@ REMOTE
               "s3://${S3_BUCKET}/deploy/shortlistos-deploy.sh" \
               --region "$AWS_REGION"
 
+            # JSON parameters avoid CLI shorthand quoting surprises with && and URLs.
+            cat > ssm-params.json <<PARAMS
+{
+  "commands": [
+    "aws s3 cp s3://${S3_BUCKET}/deploy/shortlistos-deploy.sh /tmp/shortlistos-deploy.sh --region ${AWS_REGION} && bash /tmp/shortlistos-deploy.sh"
+  ]
+}
+PARAMS
+
             COMMAND_ID=$(aws ssm send-command \
               --region "$AWS_REGION" \
               --instance-ids "$INSTANCE_ID" \
               --document-name "AWS-RunShellScript" \
               --comment "ShortlistOS ${IMAGE_TAG}" \
-              --parameters "commands=aws s3 cp s3://${S3_BUCKET}/deploy/shortlistos-deploy.sh /tmp/shortlistos-deploy.sh --region ${AWS_REGION} && bash /tmp/shortlistos-deploy.sh" \
+              --parameters file://ssm-params.json \
               --query 'Command.CommandId' --output text)
 
             echo "SSM command: $COMMAND_ID"

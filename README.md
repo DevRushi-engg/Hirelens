@@ -238,41 +238,40 @@ For AWS mode, pass the storage variables and the Gemini key as runtime environme
 
 | Resource | Value |
 | --- | --- |
-| Public URL | `http://65.2.78.244:8000` |
+| Public URL | `http://16.4.81.12:8000` |
 | Region | `ap-south-1` |
 | S3 bucket | `shortlistos-resumes-rushi-20261211` |
 | DynamoDB | `ShortlistOS_Jobs`, `ShortlistOS_Candidates` (on-demand, `job_id` / `job_id`+`candidate_id`) |
 | ECR repository | `shortlistos` (scan on push) |
 | Secrets Manager | `shortlistos/gemini-api-key` |
-| App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, port 8000 |
-| Security group | `shortlistos-app-sg` (8000 public, 22 restricted to the operator IP) |
+| App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, Elastic IP `16.4.81.12`, role `shortlistos-app-role` |
+| App security group | `shortlistos-app-sg` (8000 public, 22 restricted to the operator IP) |
+| Jenkins EC2 | `Name=shortlistos-jenkins`, Jenkins LTS + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
 
 Verified against the live endpoint: `/health` reports `storage_mode: aws` with the Gemini model configured; the demo role was screened with the real ADK workflow in ~25 s; the three candidates are stored in DynamoDB with their PDFs in S3 (`resumes/<job_id>/<candidate_id>.pdf`); CSV, `.ics` and Copilot all respond; and the job, candidates and counts survive a `docker restart`.
 
-### IAM constraint in this account
+### IAM and SSM
 
-The `hirelens` IAM user can create S3 buckets, DynamoDB tables, ECR repositories, secrets and EC2 instances, but it is denied `iam:CreateRole`, `iam:CreateInstanceProfile`, `iam:PutRolePolicy`, `iam:AttachRolePolicy` and `iam:PassRole`. As a result:
+- `shortlistos-app-role` (instance profile `shortlistos-app-profile`) grants S3 object access on the resume bucket, DynamoDB read/write on both tables, ECR pull on `shortlistos`, `secretsmanager:GetSecretValue` on the Gemini secret, and `AmazonSSMManagedInstanceCore`.
+- The instance metadata hop limit is `2`, so the container picks up role credentials through IMDSv2 without any static keys in its environment.
+- The SSM agent reports `Online`, which is what the Jenkins deploy stage targets.
+- `shortlistos-jenkins` is a dedicated IAM user with ECR push, S3 deploy-script access, `ec2:DescribeInstances` and the SSM command API - stored only in Jenkins credentials as `shortlistos-aws`.
 
-- The app instance has **no instance profile**, so it cannot use an IAM role to pull from ECR, read S3/DynamoDB or register with SSM.
-- The container receives its AWS credentials and the Gemini key as runtime environment variables at launch. They are not in git, not in the image and not in this README; rotate them after the demo.
-- The Jenkins **Deploy via SSM** stage needs an SSM-managed instance, which needs that instance profile. Grant the five IAM permissions above to the deploying principal, create `shortlistos-app-role` + `shortlistos-app-profile`, and relaunch the instance with the profile to activate the stage as written.
+Elastic IP `16.4.81.12` keeps the URL stable across stop/start, and both instances use `--restart unless-stopped`, so the stack comes back after a reboot.
 
 Manual redeploy (what the pipeline automates):
 
 ```bash
 aws ecr get-login-password --region ap-south-1 \
-  | docker login --username AWS --password-stdin <account>.dkr.ecr.ap-south-1.amazonaws.com
-docker pull <account>.dkr.ecr.ap-south-1.amazonaws.com/shortlistos:latest
+  | docker login --username AWS --password-stdin 189761005684.dkr.ecr.ap-south-1.amazonaws.com
+docker pull 189761005684.dkr.ecr.ap-south-1.amazonaws.com/shortlistos:latest
 docker rm -f shortlistos
 docker run -d --name shortlistos --restart unless-stopped -p 8000:8000 \
-  -e STORAGE_MODE=aws -e AWS_REGION=ap-south-1 \
-  -e S3_BUCKET_NAME=shortlistos-resumes-rushi-20261211 \
-  -e DYNAMO_JOBS_TABLE=ShortlistOS_Jobs \
-  -e DYNAMO_CANDIDATES_TABLE=ShortlistOS_Candidates \
-  -e GEMINI_MODEL=gemini-3.5-flash-lite \
-  -e GEMINI_API_KEY=<from Secrets Manager> \
-  <account>.dkr.ecr.ap-south-1.amazonaws.com/shortlistos:latest
+  --env-file /root/shortlistos.env \
+  189761005684.dkr.ecr.ap-south-1.amazonaws.com/shortlistos:latest
 ```
+
+`/root/shortlistos.env` holds the non-secret storage settings plus the Gemini key pulled from Secrets Manager at deploy time; the container inherits AWS access from the instance role.
 
 ### Jenkins pipeline
 
