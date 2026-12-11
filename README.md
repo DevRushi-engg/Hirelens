@@ -1,0 +1,280 @@
+# ShortlistOS
+
+**Evidence-first, multi-agent hiring.** ShortlistOS screens resumes against a role rubric, verifies candidate claims against live GitHub data, rejects prompt-injection attacks before any model sees them, and turns the result into a recruiter-ready shortlist, interview kit and outreach draft.
+
+Built as three sequential phases: a FastAPI + `google-adk` backend, a React + Vite + TypeScript frontend, and a single-container delivery pipeline that builds in Jenkins and deploys to AWS via SSM.
+
+---
+
+## What it does
+
+| Capability | Detail |
+| --- | --- |
+| Multi-agent screening | Intake → parallel gates, evidence scoring and GitHub verification → action assembly |
+| Deterministic scoring | Overall score and stage are computed in Python, never by the LLM |
+| Verbatim evidence | Every dimension must quote the resume; hallucinated quotes are replaced with real text |
+| Claim verification | GitHub profile, public repos and languages via the live REST API with graceful fallbacks |
+| Prompt-injection defence | Attacked lines are detected, stripped before the LLM runs, and the candidate is always rejected |
+| Blind screening | Names, emails, phones and LinkedIn are redacted before evaluation; identity can be revealed later |
+| Recruiter actions | Stage moves, interview kit, ICS calendar invite, CSV export and a storage-aware Copilot |
+| Durable storage | Amazon S3 + DynamoDB in the cloud, SQLite + local files offline through the same interface |
+
+---
+
+## Architecture
+
+```
+Browser (React SPA, Inter + Tailwind)
+        │  /api/* and /health
+        ▼
+FastAPI (Uvicorn, port 8000) ─── serves frontend/dist for every SPA route
+        │
+        ├── google-adk workflow ── Gemini 3.5 Flash-Lite (when GEMINI_API_KEY is set)
+        │       └── deterministic engine fallback when the model is unavailable
+        │
+        ├── Deterministic tools
+        │       ├── PDF text extraction        (pypdf)
+        │       ├── Prompt-injection detection
+        │       ├── PII redaction (blind mode)
+        │       ├── GitHub claim verification  (httpx, 5s timeout)
+        │       ├── ICS invite generation
+        │       └── CSV export
+        │
+        └── StorageBackend
+                ├── STORAGE_MODE=aws   →   S3 + DynamoDB
+                └── STORAGE_MODE=local →   SQLite + ./local_storage
+```
+
+### Agent tree
+
+```
+SequentialAgent("screening_pipeline")
+├── LlmAgent("intake_agent")            → intake_result
+├── ParallelAgent("evaluation_committee")
+│   ├── LlmAgent("gatekeeper_agent")    → gate_results
+│   ├── LlmAgent("evidence_scorer_agent") → evidence_items
+│   └── LlmAgent("verifier_agent")      → github_verification  [verify_github_profile tool]
+└── LlmAgent("action_agent")            → action_plan
+```
+
+The Copilot is a separate `LlmAgent` bound to storage tools (`list_job_candidates`, `compare_candidates`, `update_candidate_stage`, `regenerate_interview_kit`). Without a model key, a deterministic router answers the same intents so the product remains fully usable offline.
+
+### Resilience rules
+
+- Security scanning happens **before** any LLM call; flagged lines never reach the model.
+- Every agent response is fence-stripped, validated with Pydantic v2 and repaired once.
+- A failed stage falls back to deterministic output; an HTTP 500 is never surfaced for a model error.
+- The verifier's answer is treated as a draft: the deterministic GitHub tool re-checks the resume handle.
+- GitHub calls use a 5-second timeout and handle 404, rate limits, and network failures.
+
+---
+
+## Scoring rubric
+
+| Dimension | Weight | Signals |
+| --- | --- | --- |
+| Technical skills | 35% | Must-have coverage, nice-to-have coverage |
+| Experience depth | 25% | Years vs minimum, seniority of ownership |
+| Project impact | 20% | Quantified outcomes (latency, scale, conversion) |
+| Role alignment | 20% | Overlap with the role description and team context |
+
+**Stage rules**
+
+- `REJECTED` — prompt injection detected **or** overall score < 50.
+- `SHORTLISTED` — every hard gate passes **and** score ≥ `shortlist_threshold`.
+- `REVIEW` — everything else.
+
+Hard gates are the job's must-have skills plus the minimum experience. The LLM may write evidence, gaps, questions and outreach; it cannot change a score or a stage.
+
+---
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Status, storage mode, model configuration |
+| GET | `/api/jobs` | List roles |
+| POST | `/api/jobs` | Create a role from a rubric |
+| POST | `/api/jobs/seed-sample` | Create the demo Senior Full-Stack Engineer role |
+| GET | `/api/jobs/{job_id}` | Fetch one role with live counts |
+| DELETE | `/api/jobs/{job_id}` | Delete a role and its candidates/resumes |
+| GET | `/api/jobs/{job_id}/candidates?stage=` | Candidates, optionally filtered by stage |
+| POST | `/api/jobs/{job_id}/screen` | Multipart PDF upload (`files`, `blind_mode`) |
+| POST | `/api/jobs/{job_id}/seed-candidates?blind_mode=` | Screen the three demo resumes |
+| PATCH | `/api/jobs/{job_id}/candidates/{candidate_id}` | Stage, identity reveal, outreach edits |
+| GET | `/api/jobs/{job_id}/candidates/{candidate_id}/invite.ics` | Calendar invite |
+| GET | `/api/jobs/{job_id}/export.csv` | Ranked CSV export |
+| POST | `/api/jobs/{job_id}/copilot` | Recruiter Copilot with persisted actions |
+
+Interactive OpenAPI docs are available at `/docs`.
+
+### Storage layout
+
+| Mode | Resumes | Jobs | Candidates |
+| --- | --- | --- | --- |
+| `local` | `local_storage/resumes/{job_id}/{candidate_id}.pdf` | SQLite `jobs` | SQLite `candidates` |
+| `aws` | `s3://<bucket>/resumes/{job_id}/{candidate_id}.pdf` | DynamoDB `ShortlistOS_Jobs` | DynamoDB `ShortlistOS_Candidates` |
+
+DynamoDB values are `Decimal`-safe; counts are refreshed on every save and patch.
+
+---
+
+## Repository layout
+
+```
+backend/
+  main.py            FastAPI routes, upload validation, SPA hosting
+  models.py          Single source of truth for every JSON field
+  tools.py           Six deterministic tools
+  storage.py         Local and AWS backends behind one interface
+  agents/pipeline.py ADK workflow, JSON hygiene, deterministic engine, Copilot
+  sample_data.py     Demo role and three generated PDFs (including an injection attack)
+  config.py          Typed environment settings
+frontend/
+  src/pages/         Roles workspace and job detail workspace
+  src/components/    Tables, drawers, charts, modals, toasts, skeletons
+  src/api.ts         Typed client for every endpoint
+  src/types.ts       Mirrors backend/models.py field for field
+tests/               34 offline tests (tools, API, agents, persistence)
+Dockerfile           Multi-stage Node build + Python runtime, tests run in-image
+Jenkinsfile          Checkout → Build → Test → Push to ECR → Deploy via SSM
+```
+
+---
+
+## Run locally
+
+### Backend
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env          # add GEMINI_API_KEY if you have one
+.venv/bin/uvicorn backend.main:app --reload --port 8000
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm ci
+npm run dev                   # http://localhost:5173, proxies /api to :8000
+```
+
+Production build (served by FastAPI):
+
+```bash
+cd frontend && npm ci && npm run build
+cd .. && .venv/bin/uvicorn backend.main:app --port 8000
+```
+
+### Demo walkthrough
+
+1. Open the app and choose **Demo role** (or `POST /api/jobs/seed-sample`).
+2. Choose **Seed demo candidates**. Three resumes are generated and screened:
+   - Aarav Mehta — strong full-stack profile → **Shortlisted**
+   - Nadia Kowalczyk — mid-level profile with visible gaps → **Review**
+   - Tomas Ferreira — carries a prompt-injection line → **Rejected** regardless of score
+3. Open a candidate to inspect verbatim evidence, gate-by-gate results, GitHub verification, the five-question kit and the outreach draft.
+4. Ask the Copilot to compare candidates, summarise gaps, or move the top review candidate to shortlisted.
+5. Export the ranked CSV or download a per-candidate `.ics` invite.
+
+### Tests
+
+```bash
+.venv/bin/pytest -v
+```
+
+The suite forces the deterministic engine (`GEMINI_API_KEY=""`), uses temporary SQLite storage, and stubs GitHub, so it runs offline in under two seconds.
+
+---
+
+## Configuration
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | empty | Empty → deterministic engine; set → real ADK workflow |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Any supported Gemini text model |
+| `STORAGE_MODE` | `local` | `local` or `aws` |
+| `AWS_REGION` | `ap-south-1` | Used by the AWS backend |
+| `S3_BUCKET_NAME` | empty | Required when `STORAGE_MODE=aws` |
+| `DYNAMO_JOBS_TABLE` | `ShortlistOS_Jobs` | Jobs table |
+| `DYNAMO_CANDIDATES_TABLE` | `ShortlistOS_Candidates` | Candidates table |
+| `LOCAL_DATA_DIR` | `./local_storage` | SQLite + PDF directory in local mode |
+| `GITHUB_TOKEN` | empty | Optional; lifts GitHub API limits from 60 to 5,000 req/hour |
+
+`.env` is gitignored and excluded from the Docker build context. Never commit real keys.
+
+> **Model note:** Google retired `gemini-2.5-flash` for newly issued API keys ("no longer available to new users"). The verified default is now `gemini-3.5-flash-lite`, which completed the full five-call workflow. Each resume costs five model calls (intake + three parallel evaluators + action). On the free tier (15 requests/minute), screening three resumes back-to-back can hit the rate limit; the pipeline detects the 429 and finishes that candidate with the deterministic engine instead of failing the request. Enable billing for consistent LLM execution.
+
+---
+
+## Docker
+
+```bash
+docker build -t shortlistos:local .
+
+docker run --rm -p 8000:8000 \
+  -e STORAGE_MODE=local \
+  shortlistos:local
+```
+
+The image:
+
+- builds the SPA in a Node 22 Alpine stage;
+- installs pinned Python requirements in `python:3.11-slim`;
+- runs the full `pytest` suite during the image build;
+- drops to an unprivileged `appuser`;
+- serves the API, docs and SPA from one Uvicorn process on port `8000`;
+- ships a `HEALTHCHECK` that polls `/health`.
+
+For AWS mode, pass the storage variables and the Gemini key as runtime environment variables. The key is never baked into the image.
+
+---
+
+## AWS deployment
+
+| Resource | Name |
+| --- | --- |
+| Region | `ap-south-1` |
+| S3 bucket | `shortlistos-resumes-rushi-20261211` |
+| DynamoDB | `ShortlistOS_Jobs`, `ShortlistOS_Candidates` (on-demand, `job_id` / `job_id`+`candidate_id`) |
+| ECR repository | `shortlistos` (scan on push) |
+| Secrets Manager | `shortlistos/gemini-api-key` |
+| App EC2 | `Name=shortlistos-app`, Docker + SSM agent, port 8000 |
+| Jenkins EC2 | Docker + AWS CLI + Jenkins on port 8080 |
+
+IAM for the app instance is scoped to: ECR pull, S3 object read/write on the bucket, DynamoDB read/write on the two tables, `secretsmanager:GetSecretValue` on the Gemini secret, and SSM core.
+
+### Jenkins pipeline
+
+Create a Jenkins **AWS Credentials** entry with id `shortlistos-aws`, then a Pipeline job pointing at this repository (`Jenkinsfile` in SCM). The five stages are:
+
+1. **Checkout** — logs the commit SHA.
+2. **Build image** — multi-stage Docker build with OCI labels.
+3. **Test** — runs the in-image pytest suite against the exact artifact.
+4. **Push to ECR** — resolves the account dynamically (no account id in git), creates the repo if missing, pushes `build-<n>` and `latest`.
+5. **Deploy via SSM** — renders a remote deploy script, uploads it to S3, sends an `AWS-RunShellScript` command to the instance tagged `Name=shortlistos-app`, pulls the image, fetches the Gemini secret at runtime, restarts the container, and polls `http://<instance>:8000/health` until healthy.
+
+Rollbacks are a re-run of an earlier build number; the previous image tag remains in ECR.
+
+---
+
+## Security
+
+- No secrets, account ids or keys exist in git, the Jenkinsfile or the image.
+- Uploads are validated by extension, magic bytes and size (10 MB/file, 20 files/run).
+- Resume text is scanned and sanitised before the model sees it; an injection is an automatic rejection.
+- Blind mode redacts identity before evaluation and only stores the real identity for later reveal.
+- The container runs as a non-root user and exposes only the application port.
+- GitHub verification only reads public data and never blocks screening on failure.
+
+---
+
+## Verification
+
+- `pytest -v` → **34 passed** (offline, deterministic).
+- `npm run build` → TypeScript + Vite production build, zero errors.
+- Headless Chrome against the live API → all pages, drawers, Copilot actions and exports render with zero console errors at 1440 px and 390 px.
+- Live ADK run → `gemini-3.5-flash-lite` produced validated intake, gates, evidence, verification and action JSON; rate-limited calls fall back cleanly.
+- `docker build` → tests pass inside the image; container smoke test covers `/health`, the SPA and the full seed/screen flow.

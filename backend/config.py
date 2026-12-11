@@ -23,7 +23,7 @@ class Settings(BaseSettings):
 
     # Google Gemini / ADK
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
     # Storage selection
     STORAGE_MODE: Literal["local", "aws"] = "local"

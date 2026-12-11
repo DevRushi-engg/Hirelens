@@ -1,0 +1,25 @@
+# Build context hygiene: never bake secrets, local state or heavy folders.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.venv
+venv
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.pytest_cache
+.coverage
+htmlcov
+local_storage
+frontend/node_modules
+frontend/dist
+frontend/.vite
+frontend/*.tsbuildinfo
+.agents
+.codex
+.impeccable
+tests/__pycache__
+README.md
+Jenkinsfile
