@@ -19,7 +19,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from boto3.dynamodb.conditions import Attr, Key
+from botocore.exceptions import ClientError
 
 from backend.config import get_settings
 from backend.models import Candidate, CandidatePatch, Job, Stage
@@ -237,12 +238,16 @@ class LocalStorageBackend(StorageBackend):
 # AWS backend: S3 + DynamoDB
 # ---------------------------------------------------------------------------
 def _to_dynamo(value):
-    """Convert Python primitives into DynamoDB-safe types (floats -> Decimal)."""
+    """Make a document safe for the DynamoDB resource serializer.
+
+    DynamoDB has no IEEE-754 float type, so every float is converted to
+    ``Decimal`` (via ``str`` to avoid binary noise). Everything else - strings,
+    booleans, ints, lists, nested maps and ``None`` - is accepted as-is by the
+    boto3 resource/document client.
+    """
 
     if isinstance(value, bool):
         return value
-    if isinstance(value, int):
-        return Decimal(value)
     if isinstance(value, float):
         return Decimal(str(value))
     if isinstance(value, dict):
@@ -275,7 +280,12 @@ class AwsStorageBackend(StorageBackend):
         self.jobs_table = jobs_table
         self.candidates_table = candidates_table
         self._s3 = boto3.client("s3", region_name=region)
+        # Control-plane client (describe/create table); the resource tables
+        # below handle document (de)serialization and DynamoDB type mapping.
         self._dynamo = boto3.client("dynamodb", region_name=region)
+        resource = boto3.resource("dynamodb", region_name=region)
+        self._jobs = resource.Table(jobs_table)
+        self._candidates = resource.Table(candidates_table)
         self._ensure_bucket()
         self._ensure_tables()
 
@@ -334,23 +344,18 @@ class AwsStorageBackend(StorageBackend):
 
     # -- jobs ---------------------------------------------------------------
     def save_job(self, job: Job) -> Job:
-        self._dynamo.put_item(
-            TableName=self.jobs_table, Item=_to_dynamo(job.model_dump(mode="json"))
-        )
+        self._jobs.put_item(Item=_to_dynamo(job.model_dump(mode="json")))
         return job
 
     def get_job(self, job_id: str) -> Job | None:
-        response = self._dynamo.get_item(
-            TableName=self.jobs_table, Key={"job_id": {"S": job_id}}
-        )
-        item = response.get("Item")
+        item = self._jobs.get_item(Key={"job_id": job_id}).get("Item")
         return Job(**_from_dynamo(item)) if item else None
 
     def list_jobs(self) -> list[Job]:
         items: list[dict] = []
-        request: dict = {"TableName": self.jobs_table}
+        request: dict = {}
         while True:
-            response = self._dynamo.scan(**request)
+            response = self._jobs.scan(**request)
             items.extend(response.get("Items", []))
             last_key = response.get("LastEvaluatedKey")
             if not last_key:
@@ -361,9 +366,8 @@ class AwsStorageBackend(StorageBackend):
 
     def delete_job(self, job_id: str) -> None:
         for candidate in self.list_candidates(job_id):
-            self._dynamo.delete_item(
-                TableName=self.candidates_table,
-                Key={"job_id": {"S": job_id}, "candidate_id": {"S": candidate.candidate_id}},
+            self._candidates.delete_item(
+                Key={"job_id": job_id, "candidate_id": candidate.candidate_id}
             )
 
         paginator = self._s3.get_paginator("list_objects_v2")
@@ -372,7 +376,7 @@ class AwsStorageBackend(StorageBackend):
             if objects:
                 self._s3.delete_objects(Bucket=self.bucket, Delete={"Objects": objects})
 
-        self._dynamo.delete_item(TableName=self.jobs_table, Key={"job_id": {"S": job_id}})
+        self._jobs.delete_item(Key={"job_id": job_id})
 
     # -- candidates ---------------------------------------------------------
     def save_candidate(self, candidate: Candidate, pdf_bytes: bytes | None = None) -> Candidate:
@@ -384,27 +388,20 @@ class AwsStorageBackend(StorageBackend):
                 ContentType="application/pdf",
                 ServerSideEncryption="AES256",
             )
-        self._dynamo.put_item(
-            TableName=self.candidates_table,
-            Item=_to_dynamo(candidate.model_dump(mode="json")),
+        self._candidates.put_item(
+            Item=_to_dynamo(candidate.model_dump(mode="json"))
         )
         self._refresh_job_counts(candidate.job_id)
         return candidate
 
     def list_candidates(self, job_id: str, stage: Stage | None = None) -> list[Candidate]:
-        request: dict = {
-            "TableName": self.candidates_table,
-            "KeyConditionExpression": "job_id = :job_id",
-            "ExpressionAttributeValues": {":job_id": {"S": job_id}},
-        }
+        request: dict = {"KeyConditionExpression": Key("job_id").eq(job_id)}
         if stage:
-            request["FilterExpression"] = "#stage = :stage"
-            request["ExpressionAttributeNames"] = {"#stage": "stage"}
-            request["ExpressionAttributeValues"][":stage"] = {"S": stage}
+            request["FilterExpression"] = Attr("stage").eq(stage)
 
         items: list[dict] = []
         while True:
-            response = self._dynamo.query(**request)
+            response = self._candidates.query(**request)
             items.extend(response.get("Items", []))
             last_key = response.get("LastEvaluatedKey")
             if not last_key:
@@ -413,11 +410,9 @@ class AwsStorageBackend(StorageBackend):
         return _sort_candidates([Candidate(**_from_dynamo(item)) for item in items])
 
     def get_candidate(self, job_id: str, candidate_id: str) -> Candidate | None:
-        response = self._dynamo.get_item(
-            TableName=self.candidates_table,
-            Key={"job_id": {"S": job_id}, "candidate_id": {"S": candidate_id}},
-        )
-        item = response.get("Item")
+        item = self._candidates.get_item(
+            Key={"job_id": job_id, "candidate_id": candidate_id}
+        ).get("Item")
         return Candidate(**_from_dynamo(item)) if item else None
 
     def patch_candidate(

@@ -135,7 +135,7 @@ frontend/
   src/components/    Tables, drawers, charts, modals, toasts, skeletons
   src/api.ts         Typed client for every endpoint
   src/types.ts       Mirrors backend/models.py field for field
-tests/               34 offline tests (tools, API, agents, persistence)
+tests/               43 offline tests (tools, API, agents, local + AWS persistence)
 Dockerfile           Multi-stage Node build + Python runtime, tests run in-image
 Jenkinsfile          Checkout → Build → Test → Push to ECR → Deploy via SSM
 ```
@@ -234,17 +234,45 @@ For AWS mode, pass the storage variables and the Gemini key as runtime environme
 
 ## AWS deployment
 
-| Resource | Name |
+### Live environment
+
+| Resource | Value |
 | --- | --- |
+| Public URL | `http://65.2.78.244:8000` |
 | Region | `ap-south-1` |
 | S3 bucket | `shortlistos-resumes-rushi-20261211` |
 | DynamoDB | `ShortlistOS_Jobs`, `ShortlistOS_Candidates` (on-demand, `job_id` / `job_id`+`candidate_id`) |
 | ECR repository | `shortlistos` (scan on push) |
 | Secrets Manager | `shortlistos/gemini-api-key` |
-| App EC2 | `Name=shortlistos-app`, Docker + SSM agent, port 8000 |
-| Jenkins EC2 | Docker + AWS CLI + Jenkins on port 8080 |
+| App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, port 8000 |
+| Security group | `shortlistos-app-sg` (8000 public, 22 restricted to the operator IP) |
 
-IAM for the app instance is scoped to: ECR pull, S3 object read/write on the bucket, DynamoDB read/write on the two tables, `secretsmanager:GetSecretValue` on the Gemini secret, and SSM core.
+Verified against the live endpoint: `/health` reports `storage_mode: aws` with the Gemini model configured; the demo role was screened with the real ADK workflow in ~25 s; the three candidates are stored in DynamoDB with their PDFs in S3 (`resumes/<job_id>/<candidate_id>.pdf`); CSV, `.ics` and Copilot all respond; and the job, candidates and counts survive a `docker restart`.
+
+### IAM constraint in this account
+
+The `hirelens` IAM user can create S3 buckets, DynamoDB tables, ECR repositories, secrets and EC2 instances, but it is denied `iam:CreateRole`, `iam:CreateInstanceProfile`, `iam:PutRolePolicy`, `iam:AttachRolePolicy` and `iam:PassRole`. As a result:
+
+- The app instance has **no instance profile**, so it cannot use an IAM role to pull from ECR, read S3/DynamoDB or register with SSM.
+- The container receives its AWS credentials and the Gemini key as runtime environment variables at launch. They are not in git, not in the image and not in this README; rotate them after the demo.
+- The Jenkins **Deploy via SSM** stage needs an SSM-managed instance, which needs that instance profile. Grant the five IAM permissions above to the deploying principal, create `shortlistos-app-role` + `shortlistos-app-profile`, and relaunch the instance with the profile to activate the stage as written.
+
+Manual redeploy (what the pipeline automates):
+
+```bash
+aws ecr get-login-password --region ap-south-1 \
+  | docker login --username AWS --password-stdin <account>.dkr.ecr.ap-south-1.amazonaws.com
+docker pull <account>.dkr.ecr.ap-south-1.amazonaws.com/shortlistos:latest
+docker rm -f shortlistos
+docker run -d --name shortlistos --restart unless-stopped -p 8000:8000 \
+  -e STORAGE_MODE=aws -e AWS_REGION=ap-south-1 \
+  -e S3_BUCKET_NAME=shortlistos-resumes-rushi-20261211 \
+  -e DYNAMO_JOBS_TABLE=ShortlistOS_Jobs \
+  -e DYNAMO_CANDIDATES_TABLE=ShortlistOS_Candidates \
+  -e GEMINI_MODEL=gemini-3.5-flash-lite \
+  -e GEMINI_API_KEY=<from Secrets Manager> \
+  <account>.dkr.ecr.ap-south-1.amazonaws.com/shortlistos:latest
+```
 
 ### Jenkins pipeline
 
@@ -273,7 +301,7 @@ Rollbacks are a re-run of an earlier build number; the previous image tag remain
 
 ## Verification
 
-- `pytest -v` → **34 passed** (offline, deterministic).
+- `pytest -v` → **43 passed** (offline: deterministic engine, SQLite and moto-backed S3/DynamoDB).
 - `npm run build` → TypeScript + Vite production build, zero errors.
 - Headless Chrome against the live API → all pages, drawers, Copilot actions and exports render with zero console errors at 1440 px and 390 px.
 - Live ADK run → `gemini-3.5-flash-lite` produced validated intake, gates, evidence, verification and action JSON; rate-limited calls fall back cleanly.
