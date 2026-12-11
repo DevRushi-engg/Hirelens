@@ -1,0 +1,137 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply bg-canvas font-sans text-ink;
+  }
+
+  ::selection {
+    background: #dbeafe;
+  }
+
+  :focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+
+  input,
+  textarea,
+  select,
+  button {
+    font: inherit;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  .panel {
+    @apply rounded-xl border border-line bg-surface shadow-xs;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-white transition duration-200 ease-out hover:bg-zinc-800 active:translate-y-px disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-line bg-surface px-4 py-2.5 text-sm font-medium text-ink shadow-xs transition duration-200 ease-out hover:bg-zinc-50 active:translate-y-px disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-sm font-medium text-body transition duration-200 ease-out hover:bg-zinc-100 hover:text-ink active:translate-y-px disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .input {
+    @apply w-full rounded-lg border border-line bg-surface px-3 py-2.5 text-sm text-ink placeholder:text-muted transition duration-200 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15;
+  }
+
+  .label {
+    @apply mb-1.5 block text-[13px] font-medium text-body;
+  }
+
+  .hint {
+    @apply mt-1 text-xs leading-relaxed text-muted;
+  }
+
+  .error-text {
+    @apply mt-1 text-xs font-medium text-rose-600;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-md border border-line bg-canvas px-2 py-0.5 text-[11px] font-medium text-body;
+  }
+
+  .tab {
+    @apply relative inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] font-medium text-body transition duration-200 ease-out hover:bg-zinc-100 hover:text-ink;
+  }
+
+  .tab-active {
+    @apply bg-white text-ink shadow-xs ring-1 ring-line;
+  }
+
+  .skeleton {
+    @apply relative overflow-hidden rounded-md bg-zinc-100;
+  }
+
+  .skeleton::after {
+    content: "";
+    @apply absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-white/70 to-transparent;
+  }
+}
+
+@layer utilities {
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .stagger-row {
+    /* No fill mode: rows stay visible even if an animation frame never runs
+       (screenshots, reduced motion, background tabs). */
+    animation: fade-in 260ms cubic-bezier(0.16, 1, 0.3, 1);
+    animation-delay: calc(var(--row-index, 0) * 18ms);
+  }
+}
+
+/* Thin, quiet scrollbars for tables and drawers */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #d4d4d8 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #d4d4d8;
+  border-radius: 9999px;
+}
