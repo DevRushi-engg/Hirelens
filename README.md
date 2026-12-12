@@ -138,6 +138,7 @@ frontend/
 tests/               43 offline tests (tools, API, agents, local + AWS persistence)
 Dockerfile           Multi-stage Node build + Python runtime, tests run in-image
 Jenkinsfile          Checkout → Build → Test → Push to ECR → Deploy via SSM
+docs/PROJECT-GUIDE.md  Full build, AWS and CI/CD study guide (modules M0–M14)
 ```
 
 ---
@@ -246,7 +247,7 @@ For AWS mode, pass the storage variables and the Gemini key as runtime environme
 | Secrets Manager | `shortlistos/gemini-api-key` |
 | App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, Elastic IP `16.4.81.12`, role `shortlistos-app-role` |
 | App security group | `shortlistos-app-sg` (8000 public, 22 restricted to the operator IP) |
-| Jenkins EC2 | `i-09bbaaae108b9c54b` at `http://65.1.92.30:8080`, Jenkins LTS + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
+| Jenkins EC2 | `i-09bbaaae108b9c54b` at `http://65.1.92.30:8080`, Jenkins LTS on **JDK 21** + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
 
 Verified against the live endpoint: `/health` reports `storage_mode: aws` with the Gemini model configured; the demo role was screened with the real ADK workflow in ~25 s; the three candidates are stored in DynamoDB with their PDFs in S3 (`resumes/<job_id>/<candidate_id>.pdf`); CSV, `.ics` and Copilot all respond; and the job, candidates and counts survive a `docker restart`.
 
