@@ -142,6 +142,48 @@ def test_blind_screening_masks_identity_everywhere(sample_job):
     assert "aarav.mehta@proton.me" not in exposed_text
 
 
+def test_blind_mode_redacts_identity_before_the_llm_call(sample_job, monkeypatch):
+    """The external model must never receive the candidate's real identity."""
+
+    captured: dict[str, str] = {}
+
+    async def fake_workflow(job, resume_text, github_hint):  # noqa: ARG001
+        captured["text"] = resume_text
+        return {}
+
+    monkeypatch.setattr(
+        pipeline, "get_settings", lambda: Settings(GEMINI_API_KEY="test-key")
+    )
+    monkeypatch.setattr(pipeline, "_run_adk_workflow", fake_workflow)
+
+    _, content = generate_sample_resumes()[0]
+    asyncio.run(pipeline.screen_candidate(sample_job, "aarav.pdf", content, blind_mode=True))
+
+    text = captured["text"].lower()
+    assert "aarav" not in text
+    assert "mehta" not in text
+    assert "aarav.mehta@proton.me" not in text
+    assert "[redacted]" in text
+
+
+def test_non_blind_mode_still_sends_the_real_resume(sample_job, monkeypatch):
+    captured: dict[str, str] = {}
+
+    async def fake_workflow(job, resume_text, github_hint):  # noqa: ARG001
+        captured["text"] = resume_text
+        return {}
+
+    monkeypatch.setattr(
+        pipeline, "get_settings", lambda: Settings(GEMINI_API_KEY="test-key")
+    )
+    monkeypatch.setattr(pipeline, "_run_adk_workflow", fake_workflow)
+
+    _, content = generate_sample_resumes()[0]
+    asyncio.run(pipeline.screen_candidate(sample_job, "aarav.pdf", content, blind_mode=False))
+
+    assert "aarav" in captured["text"].lower()
+
+
 def test_invalid_pdf_is_rejected(sample_job):
     with pytest.raises(ValueError):
         asyncio.run(pipeline.screen_candidate(sample_job, "x.pdf", b"not a pdf"))

@@ -112,4 +112,8 @@ export interface HealthResponse {
   model: string;
 }
 
+export interface AuthStatus {
+  authenticated: boolean;
+}
+
 export const STAGES: Stage[] = ["SHORTLISTED", "REVIEW", "REJECTED"];

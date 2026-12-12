@@ -13,6 +13,12 @@ import tempfile
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["STORAGE_MODE"] = "local"
 os.environ["LOCAL_DATA_DIR"] = tempfile.mkdtemp(prefix="shortlistos-tests-")
+os.environ["SHORTLISTOS_ADMIN_PASSWORD"] = "test-password"
+os.environ["SHORTLISTOS_SESSION_SECRET"] = "test-session-secret-0123456789"
+os.environ["SHORTLISTOS_COOKIE_SECURE"] = "false"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+
+TEST_PASSWORD = os.environ["SHORTLISTOS_ADMIN_PASSWORD"]
 
 import pytest
 from fastapi.testclient import TestClient
@@ -79,13 +85,33 @@ def sample_job(storage) -> Job:
     return storage.save_job(job)
 
 
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    """Keep counters from leaking between tests."""
+
+    from backend.ratelimit import limiter
+
+    limiter.reset()
+    yield
+    limiter.reset()
+
+
 @pytest.fixture
-def client(storage, monkeypatch) -> TestClient:
-    """API client wired to the isolated storage backend."""
+def anon_client(storage, monkeypatch) -> TestClient:
+    """Unauthenticated API client (used to assert 401 behaviour)."""
 
     monkeypatch.setattr(main_module, "get_storage", lambda: storage)
     with TestClient(main_module.app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def client(anon_client) -> TestClient:
+    """API client with a valid recruiter session."""
+
+    response = anon_client.post("/auth/login", json={"password": TEST_PASSWORD})
+    assert response.status_code == 200, response.text
+    yield anon_client
 
 
 def _evidence() -> list[EvidenceItem]:

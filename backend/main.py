@@ -15,13 +15,15 @@ import uuid
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.agents.pipeline import run_copilot, screen_candidate
+from backend.auth import is_authenticated, router as auth_router
 from backend.config import get_settings
+from backend.ratelimit import client_address, limiter
 from backend.models import (
     Candidate,
     CandidatePatch,
@@ -49,6 +51,57 @@ app = FastAPI(
     version="1.0.0",
 )
 
+app.include_router(auth_router)
+
+_settings_at_import = get_settings()
+if _settings_at_import.STORAGE_MODE == "aws" and not _settings_at_import.auth_configured:
+    raise RuntimeError(
+        "SHORTLISTOS_ADMIN_PASSWORD and SHORTLISTOS_SESSION_SECRET are required "
+        "when STORAGE_MODE=aws; refusing to expose candidate data without a login."
+    )
+
+
+def _rate_bucket(path: str) -> tuple[str, int] | None:
+    """Map a request path to a limiter bucket and its per-minute budget."""
+
+    settings = get_settings()
+    if not settings.RATE_LIMIT_ENABLED:
+        return None
+    if path == "/auth/login":
+        return "login", settings.RATE_LIMIT_LOGIN_PER_MINUTE
+    if path.startswith("/api/") and path.endswith("/screen"):
+        return "screen", settings.RATE_LIMIT_SCREEN_PER_MINUTE
+    if path.startswith("/api/") and path.endswith("/copilot"):
+        return "copilot", settings.RATE_LIMIT_COPILOT_PER_MINUTE
+    if path.startswith("/api/"):
+        return "api", settings.RATE_LIMIT_API_PER_MINUTE
+    return None
+
+
+@app.middleware("http")
+async def protect_requests(request: Request, call_next):
+    """Rate-limit abusive callers, then require a session for the JSON API."""
+
+    path = request.url.path
+    bucket = _rate_bucket(path)
+    if bucket is not None:
+        forwarded = {key.lower(): value for key, value in request.headers.items()}
+        client = client_address(forwarded, request.client.host if request.client else None)
+        allowed, retry_after = limiter.allow(client, *bucket)
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": f"Too many requests. Retry in {retry_after} seconds."},
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    if path.startswith("/api/") and not is_authenticated(request):
+        return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+
+    return await call_next(request)
+
+
+# Added last so CORS stays the outermost middleware, including on 401/429.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],

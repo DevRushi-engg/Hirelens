@@ -168,6 +168,9 @@ def test_api_seed_endpoint_works_on_aws_storage(aws_storage, monkeypatch):
     monkeypatch.setattr(main_module, "get_storage", lambda: aws_storage)
 
     with TestClient(main_module.app) as client:
+        login = client.post("/auth/login", json={"password": "test-password"})
+        assert login.status_code == 200, login.text
+
         created = client.post("/api/jobs/seed-sample")
         assert created.status_code == 201, created.text
         job_id = created.json()["job_id"]

@@ -870,9 +870,16 @@ async def screen_candidate(
     intake_preview = _heuristic_intake(safe_text)
 
     if use_llm:
+        # Blind mode must redact identity before the text leaves the process:
+        # the model is an external API, so sanitising only our own output is
+        # not enough. The heuristic intake above already captured the real
+        # identity, which stays in ``intake_preview`` on our side.
+        llm_text = safe_text
+        if blind_mode:
+            llm_text = redact_pii(safe_text, intake_preview.real_name, intake_preview.email)
         try:
             state = await asyncio.wait_for(
-                _run_adk_workflow(job, safe_text, intake_preview.github_username),
+                _run_adk_workflow(job, llm_text, intake_preview.github_username),
                 timeout=AGENT_TIMEOUT_SECONDS,
             )
         except Exception as exc:  # noqa: BLE001 - any agent failure must degrade gracefully

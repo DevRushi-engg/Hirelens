@@ -1,15 +1,16 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { NavLink } from "react-router-dom";
-import { ArrowUpRight, Radio } from "lucide-react";
+import { ArrowUpRight, LogOut, Radio } from "lucide-react";
 import { api } from "../api";
 import type { HealthResponse } from "../types";
 import { cn } from "../lib/format";
 
 interface LayoutProps {
   children: ReactNode;
+  onLogout?: () => void;
 }
 
-export function Layout({ children }: LayoutProps) {
+export function Layout({ children, onLogout }: LayoutProps) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [offline, setOffline] = useState(false);
 
@@ -86,9 +87,20 @@ export function Layout({ children }: LayoutProps) {
               />
               {online ? (health ? health.storage_mode.toUpperCase() : "Connecting") : "API offline"}
             </span>
-            <span className="font-mono text-[11px] tnum text-muted">
+            <span className="hidden font-mono text-[11px] tnum text-muted sm:inline">
               {health ? (health.gemini_configured ? "llm: gemini" : "llm: local engine") : ""}
             </span>
+            {onLogout ? (
+              <button
+                type="button"
+                onClick={onLogout}
+                className="btn-ghost"
+                title="Sign out"
+              >
+                <LogOut className="h-3.5 w-3.5" strokeWidth={2} />
+                <span className="hidden sm:inline">Sign out</span>
+              </button>
+            ) : null}
           </div>
         </div>
       </header>

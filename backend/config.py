@@ -37,6 +37,25 @@ class Settings(BaseSettings):
     # Local persistence
     LOCAL_DATA_DIR: str = "./local_storage"
 
+    # Session authentication (recruiter UI + API)
+    SHORTLISTOS_ADMIN_PASSWORD: str = ""
+    SHORTLISTOS_SESSION_SECRET: str = ""
+    SHORTLISTOS_COOKIE_SECURE: bool = False
+    SESSION_TTL_HOURS: int = 12
+
+    # Abuse protection (per client IP, sliding 60-second window)
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_LOGIN_PER_MINUTE: int = 5
+    RATE_LIMIT_SCREEN_PER_MINUTE: int = 10
+    RATE_LIMIT_COPILOT_PER_MINUTE: int = 20
+    RATE_LIMIT_API_PER_MINUTE: int = 120
+
+    @property
+    def auth_configured(self) -> bool:
+        """True when both the login password and signing secret are present."""
+
+        return bool(self.SHORTLISTOS_ADMIN_PASSWORD and self.SHORTLISTOS_SESSION_SECRET)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

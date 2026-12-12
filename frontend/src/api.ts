@@ -1,4 +1,5 @@
 import type {
+  AuthStatus,
   Candidate,
   CandidatePatch,
   CopilotResponse,
@@ -48,6 +49,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith("/auth/login")) {
+      window.dispatchEvent(new Event("shortlistos:unauthorized"));
+    }
     throw new ApiError(response.status, await readError(response));
   }
   if (response.status === 204) {
@@ -59,6 +63,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   health(): Promise<HealthResponse> {
     return request<HealthResponse>("/health");
+  },
+
+  login(password: string): Promise<AuthStatus> {
+    return request<AuthStatus>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    });
+  },
+
+  logout(): Promise<AuthStatus> {
+    return request<AuthStatus>("/auth/logout", { method: "POST" });
+  },
+
+  me(): Promise<AuthStatus> {
+    return request<AuthStatus>("/auth/me");
   },
 
   listJobs(): Promise<Job[]> {

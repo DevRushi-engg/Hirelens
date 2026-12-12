@@ -31,6 +31,8 @@ pipeline {
     DYNAMO_JOBS_TABLE     = 'ShortlistOS_Jobs'
     DYNAMO_CANDIDATES_TABLE = 'ShortlistOS_Candidates'
     GEMINI_SECRET_ID      = 'shortlistos/gemini-api-key'
+    ADMIN_SECRET_ID       = 'shortlistos/admin-password'
+    SESSION_SECRET_ID     = 'shortlistos/session-secret'
     IMAGE_TAG             = "build-${env.BUILD_NUMBER}"
   }
 
@@ -140,6 +142,14 @@ GEMINI_KEY=$(aws secretsmanager get-secret-value \
   --region "$AWS_DEFAULT_REGION" \
   --secret-id "__SECRET_ID__" \
   --query SecretString --output text)
+ADMIN_PASSWORD=$(aws secretsmanager get-secret-value \
+  --region "$AWS_DEFAULT_REGION" \
+  --secret-id "__ADMIN_SECRET__" \
+  --query SecretString --output text)
+SESSION_SECRET=$(aws secretsmanager get-secret-value \
+  --region "$AWS_DEFAULT_REGION" \
+  --secret-id "__SESSION_SECRET__" \
+  --query SecretString --output text)
 
 docker run -d \
   --name shortlistos \
@@ -152,6 +162,9 @@ docker run -d \
   -e DYNAMO_CANDIDATES_TABLE="__CANDIDATES_TABLE__" \
   -e GEMINI_MODEL="gemini-3.5-flash-lite" \
   -e GEMINI_API_KEY="$GEMINI_KEY" \
+  -e SHORTLISTOS_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+  -e SHORTLISTOS_SESSION_SECRET="$SESSION_SECRET" \
+  -e SHORTLISTOS_COOKIE_SECURE="true" \
   "$IMAGE"
 
 docker image prune -f >/dev/null 2>&1 || true
@@ -162,6 +175,8 @@ REMOTE
               -e "s|__REGISTRY__|${REGISTRY}|g" \
               -e "s|__IMAGE__|${IMAGE}|g" \
               -e "s|__SECRET_ID__|${GEMINI_SECRET_ID}|g" \
+              -e "s|__ADMIN_SECRET__|${ADMIN_SECRET_ID}|g" \
+              -e "s|__SESSION_SECRET__|${SESSION_SECRET_ID}|g" \
               -e "s|__BUCKET__|${S3_BUCKET}|g" \
               -e "s|__JOBS_TABLE__|${DYNAMO_JOBS_TABLE}|g" \
               -e "s|__CANDIDATES_TABLE__|${DYNAMO_CANDIDATES_TABLE}|g" \

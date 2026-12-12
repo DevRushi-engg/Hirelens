@@ -25,9 +25,15 @@ Built as three sequential phases: a FastAPI + `google-adk` backend, a React + Vi
 
 ```
 Browser (React SPA, Inter + Tailwind)
-        │  /api/* and /health
+        │  HTTPS  443
+        ▼
+Caddy edge (Let's Encrypt cert, HTTP→HTTPS redirect, HSTS)  ── 16.4.81.12.sslip.io
+        │  HTTP  8000 (reachable only from the Jenkins security group)
         ▼
 FastAPI (Uvicorn, port 8000) ─── serves frontend/dist for every SPA route
+        │
+        ├── Request middleware: per-IP rate limits, then session auth on /api/*
+        │       └── password + HMAC-signed HttpOnly cookie (no token in the bundle)
         │
         ├── google-adk workflow ── Gemini 3.5 Flash-Lite (when GEMINI_API_KEY is set)
         │       └── deterministic engine fallback when the model is unavailable
@@ -92,7 +98,10 @@ Hard gates are the job's must-have skills plus the minimum experience. The LLM m
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Status, storage mode, model configuration |
+| GET | `/health` | Status, storage mode, model configuration (public) |
+| POST | `/auth/login` | Recruiter password → HttpOnly session cookie |
+| POST | `/auth/logout` | Clear the session cookie |
+| GET | `/auth/me` | `200` when the caller holds a valid session |
 | GET | `/api/jobs` | List roles |
 | POST | `/api/jobs` | Create a role from a rubric |
 | POST | `/api/jobs/seed-sample` | Create the demo Senior Full-Stack Engineer role |
@@ -107,6 +116,13 @@ Hard gates are the job's must-have skills plus the minimum experience. The LLM m
 | POST | `/api/jobs/{job_id}/copilot` | Recruiter Copilot with persisted actions |
 
 Interactive OpenAPI docs are available at `/docs`.
+
+Every `/api/*` route requires a valid session cookie and returns `401` without
+one. The cookie is `HttpOnly`, `SameSite=Lax`, signed with
+`SHORTLISTOS_SESSION_SECRET` and expires after `SESSION_TTL_HOURS`. `/health`,
+`/auth/*` and the SPA shell stay public. Rate-limit budgets are per client IP and
+per endpoint class (login / screen / copilot / general), returned as `429` with
+a `Retry-After` header.
 
 ### Storage layout
 
@@ -123,7 +139,9 @@ DynamoDB values are `Decimal`-safe; counts are refreshed on every save and patch
 
 ```
 backend/
-  main.py            FastAPI routes, upload validation, SPA hosting
+  main.py            FastAPI routes, request middleware, upload validation, SPA hosting
+  auth.py            Password login, HMAC session cookies
+  ratelimit.py       Per-IP sliding-window limiter
   models.py          Single source of truth for every JSON field
   tools.py           Six deterministic tools
   storage.py         Local and AWS backends behind one interface
@@ -131,11 +149,14 @@ backend/
   sample_data.py     Demo role and three generated PDFs (including an injection attack)
   config.py          Typed environment settings
 frontend/
-  src/pages/         Roles workspace and job detail workspace
+  src/pages/         Login page, roles workspace and job detail workspace
   src/components/    Tables, drawers, charts, modals, toasts, skeletons
   src/api.ts         Typed client for every endpoint
   src/types.ts       Mirrors backend/models.py field for field
-tests/               43 offline tests (tools, API, agents, local + AWS persistence)
+scripts/
+  shortlistos-edge.sh       Idempotent HTTPS edge (Caddy + Let's Encrypt) setup
+  shortlistos-sg-update.sh  Keeps the Jenkins security group on the operator IP
+tests/               55 offline tests (tools, API, agents, auth, rate limits, storage)
 Dockerfile           Multi-stage Node build + Python runtime, tests run in-image
 Jenkinsfile          Checkout → Build → Test → Push to ECR → Deploy via SSM
 docs/PROJECT-GUIDE.md  Full build, AWS and CI/CD study guide (modules M0–M14)
@@ -202,6 +223,15 @@ The suite forces the deterministic engine (`GEMINI_API_KEY=""`), uses temporary 
 | `DYNAMO_JOBS_TABLE` | `ShortlistOS_Jobs` | Jobs table |
 | `DYNAMO_CANDIDATES_TABLE` | `ShortlistOS_Candidates` | Candidates table |
 | `LOCAL_DATA_DIR` | `./local_storage` | SQLite + PDF directory in local mode |
+| `SHORTLISTOS_ADMIN_PASSWORD` | empty | Recruiter login password (**required** when `STORAGE_MODE=aws`) |
+| `SHORTLISTOS_SESSION_SECRET` | empty | HMAC key for session cookies (**required** when `STORAGE_MODE=aws`) |
+| `SHORTLISTOS_COOKIE_SECURE` | `false` | Force the `Secure` cookie flag; HTTPS requests also set it automatically |
+| `SESSION_TTL_HOURS` | `12` | Session lifetime |
+| `RATE_LIMIT_ENABLED` | `true` | Master switch for the sliding-window limiter |
+| `RATE_LIMIT_LOGIN_PER_MINUTE` | `5` | Login attempts per IP |
+| `RATE_LIMIT_SCREEN_PER_MINUTE` | `10` | Resume-screening calls per IP |
+| `RATE_LIMIT_COPILOT_PER_MINUTE` | `20` | Copilot calls per IP |
+| `RATE_LIMIT_API_PER_MINUTE` | `120` | Everything else under `/api/*` |
 | `GITHUB_TOKEN` | empty | Optional; lifts GitHub API limits from 60 to 5,000 req/hour |
 
 `.env` is gitignored and excluded from the Docker build context. Never commit real keys.
@@ -239,14 +269,16 @@ For AWS mode, pass the storage variables and the Gemini key as runtime environme
 
 | Resource | Value |
 | --- | --- |
-| Public URL | `http://16.4.81.12:8000` |
+| Public URL | `https://16.4.81.12.sslip.io` (Let's Encrypt certificate, HTTP→HTTPS redirect) |
+| Origin URL | `http://16.4.81.12:8000` (reachable only from the Jenkins security group) |
 | Region | `ap-south-1` |
 | S3 bucket | `shortlistos-resumes-rushi-20261211` |
 | DynamoDB | `ShortlistOS_Jobs`, `ShortlistOS_Candidates` (on-demand, `job_id` / `job_id`+`candidate_id`) |
 | ECR repository | `shortlistos` (scan on push) |
-| Secrets Manager | `shortlistos/gemini-api-key` |
+| Secrets Manager | `shortlistos/gemini-api-key`, `shortlistos/admin-password`, `shortlistos/session-secret` |
 | App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, Elastic IP `16.4.81.12`, role `shortlistos-app-role` |
-| App security group | `shortlistos-app-sg` (8000 public, 22 restricted to the operator IP) |
+| Edge | Caddy container `shortlistos-edge` on the app host, ports 80/443, reverse proxy to `172.17.0.1:8000` |
+| App security group | `shortlistos-app-sg` (443/80 public, 8000 from the Jenkins SG only, 22 restricted to the operator IP) |
 | Jenkins EC2 | `i-09bbaaae108b9c54b` at `http://65.1.92.30:8080`, Jenkins LTS on **JDK 21** + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
 
 Verified against the live endpoint: `/health` reports `storage_mode: aws` with the Gemini model configured; the demo role was screened with the real ADK workflow in ~25 s; the three candidates are stored in DynamoDB with their PDFs in S3 (`resumes/<job_id>/<candidate_id>.pdf`); CSV, `.ics` and Copilot all respond; and the job, candidates and counts survive a `docker restart`.
@@ -282,9 +314,21 @@ Jenkins is provisioned and the pipeline job `shortlistos` exists (Pipeline scrip
 2. **Build image** — multi-stage Docker build with OCI labels.
 3. **Test** — runs the in-image pytest suite against the exact artifact.
 4. **Push to ECR** — resolves the account dynamically (no account id in git), creates the repo if missing, pushes `build-<n>` and `latest`.
-5. **Deploy via SSM** — renders a remote deploy script, uploads it to S3, sends an `AWS-RunShellScript` command to the instance tagged `Name=shortlistos-app`, pulls the image, fetches the Gemini secret at runtime, restarts the container, and polls `http://<instance>:8000/health` until healthy.
+5. **Deploy via SSM** — renders a remote deploy script, uploads it to S3, sends an `AWS-RunShellScript` command to the instance tagged `Name=shortlistos-app`, pulls the image, fetches the Gemini key, recruiter password and session secret from Secrets Manager at runtime, restarts the container, and polls `http://<instance>:8000/health` until healthy.
 
 Deploy via SSM reported `SSM status: Success`, and the pipeline's health check printed `Deployed: http://16.4.81.12:8000`. Rollbacks are a re-run of an earlier build number; the previous image tag remains in ECR.
+
+### HTTPS edge and login
+
+The SPA and API are served at `https://16.4.81.12.sslip.io`. `scripts/shortlistos-edge.sh` installs a Caddy container on the app host which:
+
+- obtains and renews a Let's Encrypt certificate for the `sslip.io` hostname (no domain purchase);
+- redirects HTTP to HTTPS and sends HSTS plus `nosniff` / `Referrer-Policy` headers;
+- forwards to the published app port with `X-Forwarded-Proto: https`, which is what makes the session cookie `Secure`.
+
+The script is idempotent, so re-running it after a reboot or a host change just rewrites the Caddyfile and restarts the container. The raw port `8000` is no longer public: `shortlistos-app-sg` allows it only from `shortlistos-jenkins-sg`, so the pipeline's health check still works while browsers must use HTTPS.
+
+Sign in with the password in `shortlistos/admin-password` (Secrets Manager). The password is checked server-side and never shipped to the browser; the session is an `HttpOnly` cookie valid for 12 hours. Rotate by updating the secret and re-running the pipeline — the deploy script reads it fresh every time.
 
 ### Operator IP changes
 
@@ -298,20 +342,35 @@ Deploy via SSM reported `SSM status: Success`, and the pipeline's health check p
 
 ## Security
 
-- No secrets, account ids or keys exist in git, the Jenkinsfile or the image.
+- No secrets, account ids or keys exist in git, the Jenkinsfile or the image. The
+  Gemini key, recruiter password and session secret are read from Secrets Manager
+  at deploy time.
+- **Access control:** every `/api/*` route requires a signed `HttpOnly` session
+  cookie; the password is only checked server-side. The app refuses to boot with
+  `STORAGE_MODE=aws` if the password or signing secret is missing.
+- **Transport:** all user traffic goes through the Caddy edge over HTTPS with a
+  valid Let's Encrypt certificate, HSTS, and an HTTP→HTTPS redirect. The raw
+  application port accepts traffic only from the Jenkins security group.
+- **Abuse protection:** per-IP sliding-window limits on login, screening, Copilot
+  and general API calls, returning `429` + `Retry-After`.
 - Uploads are validated by extension, magic bytes and size (10 MB/file, 20 files/run).
 - Resume text is scanned and sanitised before the model sees it; an injection is an automatic rejection.
-- Blind mode redacts identity before evaluation and only stores the real identity for later reveal.
+- Blind mode redacts identity **before** the text is sent to Gemini, and only stores
+  the real identity for later reveal.
+- Model output can only change wording: scores, gates and stages are recomputed in Python.
 - The container runs as a non-root user and exposes only the application port.
-- GitHub verification only reads public data and never blocks screening on failure.
+- Resume bytes are never logged; GitHub verification only reads public data and
+  never blocks screening on failure.
 
 ---
 
 ## Verification
 
-- `pytest -v` → **43 passed** (offline: deterministic engine, SQLite and moto-backed S3/DynamoDB).
+- `pytest -q` → **55 passed** (offline: deterministic engine, SQLite and moto-backed S3/DynamoDB, plus auth and rate-limit contract tests).
 - `npm run build` → TypeScript + Vite production build, zero errors.
+- Container smoke test → `/health` `200`, `/api/jobs` `401` without a cookie, `200` after login, SPA served.
 - Headless Chrome against the live API → all pages, drawers, Copilot actions and exports render with zero console errors at 1440 px and 390 px.
 - Live ADK run → `gemini-3.5-flash-lite` produced validated intake, gates, evidence, verification and action JSON; rate-limited calls fall back cleanly.
-- `docker build` → tests pass inside the image; container smoke test covers `/health`, the SPA and the full seed/screen flow.
-- `jenkins build shortlistos` → **#1 SUCCESS**: Checkout → Build image → Test → Push to ECR → Deploy via SSM, with the SSM invocation succeeding and the live health check passing afterwards.
+- `docker build` → tests pass inside the image.
+- `jenkins build shortlistos` → Checkout → Build image → Test → Push to ECR → Deploy via SSM, with the SSM invocation succeeding and the live health check passing afterwards.
+- `https://16.4.81.12.sslip.io` → valid Let's Encrypt certificate, HTTP redirects to HTTPS, login required for every `/api/*` call.
