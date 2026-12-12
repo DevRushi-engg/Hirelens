@@ -287,7 +287,7 @@ Deploy via SSM reported `SSM status: Success`, and the pipeline's health check p
 
 ### Operator IP changes
 
-`shortlistos-jenkins-sg` admits SSH and 8080 only from the operator's current public IP. Because home and mobile ISPs rotate that address, the workstation runs `~/bin/shortlistos-sg-update.sh` every five minutes via cron. It resolves `https://checkip.amazonaws.com`, authorizes the new `/32` on ports 22 and 8080, then revokes stale ones — authorizing before revoking so access is never lost mid-change. It is idempotent and logs one line per change to `~/.shortlistos-sg.log`. Use the `shortlistos` AWS CLI profile (`~/.aws/credentials`) or run it manually:
+`shortlistos-jenkins-sg` admits SSH and 8080 only from the operator's current public IP. Because home and mobile ISPs rotate that address, the workstation runs `scripts/shortlistos-sg-update.sh` (installed as `~/bin/shortlistos-sg-update.sh`) every five minutes via cron. It resolves `https://checkip.amazonaws.com`, authorizes the new `/32` on ports 22 and 8080, then revokes stale ones — authorizing before revoking so access is never lost mid-change. It is idempotent and logs one line per change to `~/.shortlistos-sg.log`. Use the `shortlistos` AWS CLI profile (`~/.aws/credentials`) or run it manually:
 
 ```bash
 ~/bin/shortlistos-sg-update.sh
