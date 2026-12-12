@@ -160,6 +160,7 @@ tests/               55 offline tests (tools, API, agents, auth, rate limits, st
 Dockerfile           Multi-stage Node build + Python runtime, tests run in-image
 Jenkinsfile          Checkout → Build → Test → Push to ECR → Deploy via SSM
 docs/PROJECT-GUIDE.md  Full build, AWS and CI/CD study guide (modules M0–M14)
+docs/AWS-CHANGE-LOG.md Authoritative log of every AWS change (from CloudTrail) + GPT audit prompt
 ```
 
 ---
