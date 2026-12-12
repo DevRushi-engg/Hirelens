@@ -21,8 +21,8 @@ Read it in order the first time; the modules build on each other.
 | M5 | Storage layer | One interface, two backends (SQLite vs S3 + DynamoDB) |
 | M6 | Frontend | Routes, API client, components, design constraints |
 | M7 | Container image | Multi-stage build, in-image tests, non-root runtime |
-| M8 | AWS architecture | VPC, EC2, EIP, S3, DynamoDB, ECR, Secrets Manager, SSM |
-| M9 | IAM & networking | Two identities, one role, exact security-group rules |
+| M8 | AWS architecture | VPC, EC2, EIP, S3, DynamoDB, ECR, Secrets Manager, SSM, HTTPS edge |
+| M9 | IAM & networking | Three identities, one role, exact security-group rules |
 | M10 | Jenkins internals | Docker-in-Docker controller, plugins, job, credentials |
 | M11 | CI/CD pipeline | GitHub → Jenkins → ECR → SSM → EC2, stage by stage |
 | M12 | Operations | Health checks, redeploy, rollback, troubleshooting playbook |
@@ -46,12 +46,14 @@ ShortlistOS is a hiring assistant with three jobs:
 It is deliberately split into layers:
 
 ```
-React SPA  ──HTTP/JSON──▶  FastAPI  ──▶  Agent pipeline (Gemini or fallback)
-                              │
-                              ├──▶  Deterministic tools (PDF, injection, PII, GitHub, ICS, CSV)
-                              └──▶  StorageBackend
-                                      ├── local: SQLite + ./local_storage
-                                      └── aws:   S3 + DynamoDB
+Browser ──HTTPS──▶ Caddy edge (Let's Encrypt, HSTS) ──HTTP──▶ React SPA + FastAPI
+                                                              │
+                                                              ├─▶ rate limiter → session auth on /api/*
+                                                              ├─▶ Agent pipeline (Gemini or fallback)
+                                                              ├─▶ Deterministic tools (PDF, injection, PII, GitHub, ICS, CSV)
+                                                              └─▶ StorageBackend
+                                                                   ├── local: SQLite + ./local_storage
+                                                                   └── aws:   S3 + DynamoDB
 ```
 
 Two rules shape the whole design:
@@ -61,6 +63,8 @@ Two rules shape the whole design:
   reproducible and auditable.
 - **Every cloud dependency has an offline twin.** The same code runs in CI,
   on a laptop with SQLite, and in AWS with S3/DynamoDB behind one interface.
+- **Nothing is public by default.** Every `/api/*` route needs a signed session
+  cookie, every request is rate-limited, and the browser only talks HTTPS.
 
 ---
 
@@ -103,14 +107,24 @@ uses **Node 22 Alpine**.
 | Layer | Choice |
 | --- | --- |
 | Compute | 2 × EC2 `t3.small`, Amazon Linux 2023, Docker |
+| TLS edge | Caddy 2 container on the app host, Let's Encrypt via `sslip.io` |
 | Container registry | Amazon ECR (`shortlistos`) |
 | Object storage | Amazon S3 (PDFs + deploy script) |
 | Database | Amazon DynamoDB (on-demand) |
-| Secrets | AWS Secrets Manager (Gemini key) |
+| Secrets | AWS Secrets Manager (Gemini key, recruiter password, session secret) |
 | Remote execution | AWS Systems Manager `AWS-RunShellScript` |
 | CI server | Jenkins LTS in Docker on EC2 |
 | Network | Default VPC, one public subnet, Elastic IP for the app |
 | Source control | GitHub (`DevRushi-engg/Hirelens`, branch `main`) |
+
+### Application security layer
+
+| Module | Responsibility |
+| --- | --- |
+| `backend/auth.py` | Password check, HMAC-signed `HttpOnly` cookie, `/auth/login`, `/auth/logout`, `/auth/me` |
+| `backend/ratelimit.py` | Thread-safe sliding window per `(client IP, bucket)` |
+| `backend/main.py` middleware | Rate limit first, then `401` on `/api/*` without a session |
+| `scripts/shortlistos-edge.sh` | Idempotent Caddy install, HTTPS + HSTS + redirect |
 
 ---
 
@@ -218,8 +232,11 @@ and, on the candidates endpoint, generates three PDFs with `fpdf2`.
       against the resume (`_quote_is_verbatim`), GitHub re-verified by the tool.
    7. `_compute_overall()` applies the weights; `_compute_stage()` applies the
       hard rules.
-   8. Blind mode: `redact_pii()` replaces name/email/phone/LinkedIn before the
-      model sees the text; `display_name` becomes a pseudonym.
+   8. Blind mode: `redact_pii()` replaces name/email/phone/LinkedIn with
+      `[REDACTED]` **before** the text is handed to the agent tree, and the
+      same redacted text feeds the deterministic engine, the summary and the
+      outreach. The real identity stays in `intake_preview` on our side only;
+      `display_name` becomes a pseudonym.
    9. Interview kit and outreach are generated (LLM or templates).
    10. `storage.save_candidate(candidate, pdf_bytes)` writes the document and
        the PDF, then refreshes the job counters.
@@ -270,7 +287,7 @@ functions produce output without a model:
 - `_build_interview_kit` — gap-based questions with strong-answer signals.
 - `_build_outreach` — templated subject/body.
 
-The fallback is not a stub: it is the path the 43 offline tests exercise, and it
+The fallback is not a stub: it is the path the 55 offline tests exercise, and it
 is what makes `pytest` and the Docker build deterministic.
 
 ### Scoring and staging
@@ -295,6 +312,7 @@ deterministically from the resume text.
 ### Resilience rules
 
 - Security scan precedes every model call; injected lines never leave the box.
+- Blind mode redacts identity before the model call, not after it.
 - LLM JSON is fence-stripped (`extract_json`), Pydantic-validated, and repaired
   once before falling back.
 - GitHub verification is re-done by the tool; the model's answer is only a hint.
@@ -342,6 +360,21 @@ patch, resume bytes, close. `get_storage()` reads `STORAGE_MODE` and returns
 - `/jobs/:jobId` → `JobDetailPage` — candidate table, filters, charts, upload
   panel, evidence drawer, Copilot.
 - `*` → `NotFoundPage`.
+
+### Authentication gate
+
+`App.tsx` asks `/auth/me` on boot. Three states:
+
+| State | UI |
+| --- | --- |
+| `checking` | centred brand mark |
+| `anonymous` | `LoginPage` (password only) |
+| `authenticated` | `Layout` + routes |
+
+`api.ts` listens for `401` on any `/api/*` call and dispatches a
+`shortlistos:unauthorized` event, so an expired cookie drops the user back to the
+login screen instead of leaving a half-broken workspace. Sign-out lives in the
+`Layout` header and calls `/auth/logout`, which clears the cookie server-side.
 
 ### Data access
 
@@ -414,13 +447,17 @@ git push main  ─────────▶ DevRushi-engg/Hirelens
                                  ├─ docker build/push ──▶ ECR shortlistos:build-N / :latest
                                  │
                                  └─ SSM SendCommand ───▶ App EC2 i-07b8b04c0fb19d80b
-                                                         16.4.81.12 (Elastic IP) :8000
-                                                         docker pull + run
+                                                         16.4.81.12 (Elastic IP)
                                                             │
-                                                            ├─ S3 resumes/…pdf
-                                                            ├─ DynamoDB Jobs/Candidates
-                                                            ├─ Secrets Manager Gemini key
-                                                            └─ instance role (no static keys)
+                                              Browser ──HTTPS 443──▶ Caddy edge
+                                                                      │ HTTP 8000
+                                                                      ▼
+                                                                  FastAPI container
+                                                                      │
+                                                                      ├─ S3 resumes/…pdf
+                                                                      ├─ DynamoDB Jobs/Candidates
+                                                                      ├─ Secrets Manager keys
+                                                                      └─ instance role (no static keys)
 ```
 
 ### Network
@@ -438,15 +475,93 @@ git push main  ─────────▶ DevRushi-engg/Hirelens
 Neither instance has a private-only subnet, NAT gateway or load balancer. That
 is intentional for a demo: fewer moving parts, direct health checks.
 
+### HTTPS edge (why Caddy, not CloudFront)
+
+CloudFront would have been the least invasive option, but the account is
+unverified: `CreateDistribution` returns *"Your account must be verified before
+you can add new CloudFront resources"*. That requires AWS Support, not code.
+
+The alternative that needs no domain purchase is **Caddy + `sslip.io`**:
+`16.4.81.12.sslip.io` resolves to the Elastic IP, so Let's Encrypt can issue a
+real certificate over the HTTP-01 / TLS-ALPN challenge.
+
+```
+Internet ──443──▶ Caddy container (ports 80+443, cert in volume caddy_data)
+                        │ reverse_proxy 172.17.0.1:8000
+                        │ header_up X-Forwarded-Proto https
+                        ▼
+                  FastAPI container (published on the host as :8000)
+```
+
+- `scripts/shortlistos-edge.sh` is idempotent: it rewrites
+  `/opt/shortlistos-edge/Caddyfile` and creates or restarts the container.
+- Renewal is automatic; there is no cron job.
+- The certificate is *not* stored in git or in the image; it lives in the
+  `caddy_data` Docker volume.
+- `X-Forwarded-Proto: https` is what makes the session cookie `Secure`, and it
+  is what the rate limiter uses (first `X-Forwarded-For` hop = real client).
+
+Because the browser must use HTTPS, `shortlistos-app-sg` no longer exposes
+`8000` to the internet — only to the Jenkins security group, for health checks.
+
 ---
 
-## M9. IAM and networking
+## M9. IAM, access control and networking
 
-### Two identities, two jobs
+### Application access control — `backend/auth.py`
+
+IAM protects AWS; it does not protect the HTTP API. That is this layer.
+
+```
+POST /auth/login  {password}
+   ├─ constant-time compare against SHORTLISTOS_ADMIN_PASSWORD
+   ├─ wrong  → 401 (rate-limited, 5/min/IP)
+   └─ right  → Set-Cookie: shortlistos_session=<expiry>.<hmac>
+                 HttpOnly; SameSite=Lax; Secure; Max-Age=12h
+
+every /api/* request
+   ├─ rate limiter (bucket depends on the path)
+   └─ verify_token(cookie) → 401 "Authentication required." when invalid
+```
+
+Token format: `<unix_expiry>.<hex HMAC-SHA256(secret, "v1|<expiry>")>`.
+It is stateless — no session table, no extra DynamoDB read per request.
+Rotating `SHORTLISTOS_SESSION_SECRET` invalidates every session at once, which is
+the emergency "log everyone out" button.
+
+Why a cookie and not a bearer token in `localStorage`: JavaScript cannot read an
+`HttpOnly` cookie, so an XSS bug cannot exfiltrate the session, and the SPA never
+ships a secret. `SameSite=Lax` blocks cross-site form posts from reusing it.
+
+Fail-closed rule: with `STORAGE_MODE=aws`, `main.py` raises at import if the
+password or signing secret is missing. A misconfigured deploy therefore fails its
+health check instead of serving candidate data anonymously.
+
+### Rate limiting — `backend/ratelimit.py`
+
+A `deque` of timestamps per `(client IP, bucket)` inside a lock. Four buckets:
+
+| Bucket | Default | Path |
+| --- | --- | --- |
+| `login` | 5/min | `/auth/login` |
+| `screen` | 10/min | `/api/jobs/*/screen` |
+| `copilot` | 20/min | `/api/jobs/*/copilot` |
+| `api` | 120/min | everything else under `/api/` |
+
+Blocked requests get `429` plus `Retry-After`, computed from the oldest event in
+the window. `/health` is never limited, so probes and the pipeline stay reliable.
+
+Limitations to be honest about: the counter is in-process (a restart clears it,
+and two containers would not share it), and the client IP is taken from the first
+`X-Forwarded-For` hop, which is only trustworthy because `:8000` is private to
+Caddy and Jenkins. A multi-replica deployment would move this to Redis/ElastiCache
+or the load balancer.
+
+### Three identities, three jobs
 
 | Identity | Type | Used by | Purpose |
 | --- | --- | --- | --- |
-| `hirelens` | IAM **user** (operator) | your laptop / this session | Provisioning, troubleshooting, SSM, ECR/S3/Dynamo inspection |
+| `hirelens` | IAM **user** (operator) | your laptop / this session | Provisioning, troubleshooting, SSM, ECR/S3/Dynamo inspection, CloudFront/edge setup, key rotation |
 | `shortlistos-jenkins` | IAM **user** | Jenkins credential `shortlistos-aws` | Push images, read deploy script, `ssm:SendCommand`, `ec2:DescribeInstances` |
 | `shortlistos-app-role` | IAM **role** on the app instance | the running container via IMDSv2 | S3/DynamoDB/ECR pull/Secret read at runtime |
 
@@ -466,7 +581,8 @@ Inline `shortlistos-app-access`:
   on exactly `ShortlistOS_Jobs` and `ShortlistOS_Candidates`.
 - ECR `GetAuthorizationToken` + pull actions on repository `shortlistos`.
 - Secrets Manager `GetSecretValue/DescribeSecret` on
-  `shortlistos/gemini-api-key-*`.
+  `arn:aws:secretsmanager:ap-south-1:189761005684:secret:shortlistos/*`
+  (Gemini key, recruiter password, session signing secret).
 
 Instance profile: `shortlistos-app-profile` → attached to
 `i-07b8b04c0fb19d80b`.
@@ -481,9 +597,11 @@ not automatically grant the app's runtime role.
 
 | Direction | Port | Source/Dest | Note |
 | --- | --- | --- | --- |
-| Ingress | 8000 | `0.0.0.0/0` | public demo UI/API |
-| Ingress | 22 | `103.173.240.177/32` | operator SSH (stale IP; see M13) |
-| Egress | all | `0.0.0.0/0` | ECR pulls, S3, DynamoDB, Gemini, GitHub |
+| Ingress | 443 | `0.0.0.0/0` | public HTTPS edge |
+| Ingress | 80 | `0.0.0.0/0` | ACME challenge + HTTP→HTTPS redirect |
+| Ingress | 8000 | `sg-0ccffbbf5fe591b35` | raw app port, Jenkins health checks only |
+| Ingress | 22 | operator IP `/32` | operator SSH |
+| Egress | all | `0.0.0.0/0` | ECR pulls, S3, DynamoDB, Gemini, GitHub, Let's Encrypt |
 
 **`shortlistos-jenkins-sg` (`sg-0ccffbbf5fe591b35`)**
 
@@ -593,17 +711,28 @@ created if missing, then both tags are pushed.
 aws ecr get-login-password | docker login
 docker pull <image>
 docker rm -f shortlistos
-GEMINI_KEY=$(aws secretsmanager get-secret-value …)
+GEMINI_KEY=$(aws secretsmanager get-secret-value … gemini-api-key …)
+ADMIN_PASSWORD=$(aws secretsmanager get-secret-value … admin-password …)
+SESSION_SECRET=$(aws secretsmanager get-secret-value … session-secret …)
 docker run -d --name shortlistos --restart unless-stopped -p 8000:8000 \
   -e STORAGE_MODE=aws -e AWS_REGION=… -e S3_BUCKET_NAME=… \
   -e DYNAMO_JOBS_TABLE=… -e DYNAMO_CANDIDATES_TABLE=… \
   -e GEMINI_MODEL=gemini-3.5-flash-lite -e GEMINI_API_KEY="$GEMINI_KEY" \
+  -e SHORTLISTOS_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+  -e SHORTLISTOS_SESSION_SECRET="$SESSION_SECRET" \
+  -e SHORTLISTOS_COOKIE_SECURE=true \
   <image>
 docker image prune
 ```
 
-The container gets the secret at start; the instance role supplies AWS
-credentials at runtime. Nothing sensitive is written into the Jenkinsfile.
+The container gets all three secrets at start; the instance role supplies AWS
+credentials at runtime. Nothing sensitive is written into the Jenkinsfile, and
+rotating a secret requires only a rebuild — the next deploy reads it fresh.
+
+The container fails closed: `backend/main.py` raises at import time if
+`STORAGE_MODE=aws` and either the password or the signing secret is missing, so a
+broken secret configuration can never publish candidate data. The pipeline's
+health poll then fails and the build goes red instead of shipping an open API.
 
 ---
 
@@ -612,8 +741,9 @@ credentials at runtime. Nothing sensitive is written into the Jenkinsfile.
 ### Daily checks
 
 ```bash
-curl -s http://16.4.81.12:8000/health          # status, storage_mode, model
-curl -s http://16.4.81.12:8000/api/jobs        # data survives restarts
+curl -s https://16.4.81.12.sslip.io/health      # status, storage_mode, model
+curl -s -o /dev/null -w '%{http_code}\n' \
+  https://16.4.81.12.sslip.io/api/jobs          # 401 = auth working, 200 = session cookie
 ```
 
 Expected health:
@@ -637,8 +767,19 @@ Jenkinsfile always deploys the image it built. Alternatively, re-run
 
 ```bash
 ssh -i ~/.ssh/ic-key ec2-user@65.1.92.30     # Jenkins
-ssh -i ~/.ssh/ic-key ec2-user@16.4.81.12     # app (or use SSM)
+# app host: port 22 is operator-IP restricted and the operator IP rotates, so use SSM
+aws ssm start-session --target i-07b8b04c0fb19d80b
 ```
+
+### Edge troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Browser shows the certificate as invalid | Let's Encrypt challenge failed | check `docker logs shortlistos-edge`; confirm ports 80/443 are open |
+| `acme: invalidContact` | ACME email with a non-public TLD | omit the email from the Caddyfile (the shipped script does) |
+| HTTPS works, raw `:8000` times out | expected: 8000 is Jenkins-only | use `https://…sslip.io` |
+| Login succeeds but the session drops | cookie marked `Secure` while browsing plain HTTP | use the HTTPS hostname |
+| App healthy but 401 everywhere | no session cookie yet | `POST /auth/login`, then retry with the cookie jar |
 
 ### Jenkins troubleshooting
 
@@ -653,42 +794,52 @@ ssh -i ~/.ssh/ic-key ec2-user@16.4.81.12     # app (or use SSM)
 
 ---
 
-## M13. Security review and known shortcuts
+## M13. Security review
 
-### Working protections
+### Controls in place
 
-- No secrets in git or the image; `.env` is ignored.
-- Runtime AWS access via instance role; no keys in the container.
-- Gemini key in Secrets Manager, fetched at deploy time.
-- S3 bucket: all four public-access blocks, SSE-S3 encryption, versioning
-  suspended, no public policy.
-- Prompt injection detected and stripped before the model; attacked candidates
-  are auto-rejected.
-- Blind mode redacts identity before evaluation.
-- Container runs as non-root with a health check.
-- Jenkins and SSH restricted by security group; the app exposes only 8000.
+| Area | Control |
+| --- | --- |
+| API access | Password login → HMAC-signed `HttpOnly` cookie; every `/api/*` route returns `401` without it; fail-closed boot in AWS mode |
+| Abuse | Per-IP sliding window on login, screen, copilot, API; `429` + `Retry-After` |
+| Transport | HTTPS via Caddy + Let's Encrypt, HSTS, HTTP→HTTPS redirect, `Secure` cookie |
+| Network | Public 80/443 only; `8000` reachable only from the Jenkins SG; Jenkins 8080/22 pinned to the operator IP |
+| Secrets | Gemini key, recruiter password, session secret all in Secrets Manager, injected at deploy time; nothing in git or the image |
+| AWS runtime | Instance role via IMDSv2, no static keys in the container; role limited to one bucket, two tables, one repo, the `shortlistos/*` secrets |
+| Candidate PII | Private S3 (four public-access blocks, SSE-S3), private DynamoDB, PII redacted before the LLM in blind mode |
+| LLM boundary | Injection scan + line stripping before the call; per-resume input; no storage tool on screening agents; quotes re-checked; scores/gates/stages recomputed in Python |
+| Uploads | Extension + magic-byte + size checks (10 MB, 20 files) |
+| Container | Non-root `appuser`, health check, no resume text in logs |
+| Keys | Operator and Jenkins access keys rotated after the demo; old keys deleted and user-data cleared |
 
-### Demo shortcuts to fix before calling it production
+### Residual risks (documented, not hidden)
 
-1. **Secrets in EC2 user-data (historical).** The app bootstrap script embedded
-   the AWS key and Gemini key. The current container does not use them, but the
-   user-data is still readable via `describe-instance-attribute`. Rotate both
-   keys and clear user-data.
-2. **HTTP only.** No TLS/ALB; the demo URL is plain HTTP.
-3. **Jenkins UI is IP-pinned, not authenticated at the edge.** Prefer SSM port
-   forwarding or an ALB + OIDC/HTTPS instead of public 8080.
-4. **Admin password in the container environment.** Visible to anyone with
-   Docker access on the host; move to a file/secret and rotate.
-5. **App SG SSH rule is stale.** It still points at the previous operator IP;
-   only the Jenkins SG is auto-updated.
-6. **Single AZ, single instance.** No redundancy; a stop/start of Jenkins
-   changes its public IP (app has an EIP).
-7. **Manual pipeline trigger.** No GitHub webhook; a push does not deploy by
-   itself.
-8. **ECR accumulates untagged images.** Add a lifecycle policy.
-9. **No DynamoDB backups/PITR** and no S3 lifecycle for old resumes.
-10. **Shared keys were pasted in chat** — rotate the operator key, Jenkins
-    deployer key and Gemini key after the demo.
+1. **Gemini data handling.** Blind mode now redacts identity before the call, but
+   non-blind mode intentionally sends the full resume. There is no zero-retention
+   agreement, DLP, or customer-managed key; that is a Google API tier decision.
+   The Gemini key itself can only be rotated from the Google account.
+2. **One shared recruiter password.** No MFA, no per-user accounts, no audit trail
+   of who viewed which candidate. A real deployment needs SSO (Cognito/OIDC) and
+   an access log.
+3. **No WAF.** Volumetric attacks are handled by AWS's baseline, not by rules you
+   control.
+4. **`sslip.io` dependency.** The certificate hostname encodes the IP, so changing
+   the Elastic IP means re-issuing the certificate and updating `EDGE_URL`.
+5. **In-process rate limiter.** Resets on restart and is not shared across
+   replicas; fine for one container, not for horizontal scaling.
+6. **PII at rest is plaintext in DynamoDB.** Field-level or KMS CMK encryption is
+   the next hardening step; S3 is already encrypted at rest (SSE-S3).
+7. **Jenkins admin password is still in the container environment.** Visible to
+   anyone who can run `docker inspect` on the Jenkins host.
+8. **Single AZ, single instance.** No redundancy; Jenkins loses its public IP on
+   stop/start (the app keeps its Elastic IP).
+9. **Manual pipeline trigger.** No GitHub webhook; a push does not deploy by itself.
+10. **No ECR lifecycle policy, no DynamoDB PITR, no S3 lifecycle.** Storage grows
+    and there is no point-in-time recovery.
+
+---
+
+## M14. Cost and cleanup
 
 ---
 
