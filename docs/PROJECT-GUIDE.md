@@ -872,12 +872,22 @@ empty first.
 ## Appendix A — Verification commands used
 
 ```bash
-.venv/bin/pytest -q                 # 43 passed
-npm run build                       # from frontend/, zero TS errors
-docker build -t shortlistos:local . # tests run inside the image
-curl -s http://16.4.81.12:8000/health
-aws ssm get-command-invocation ...
+.venv/bin/pytest -q                       # 55 passed
+npm run build                             # from frontend/, zero TS errors
+docker build -t shortlistos:local .       # tests run inside the image
+curl -s https://16.4.81.12.sslip.io/health
+curl -s -o /dev/null -w '%{http_code}' https://16.4.81.12.sslip.io/api/jobs   # 401
+curl -c jar -H 'Content-Type: application/json' \
+  -d '{"password":"…"}' https://16.4.81.12.sslip.io/auth/login               # 200 + HttpOnly; Secure
+curl -b jar https://16.4.81.12.sslip.io/api/jobs                             # 200
+aws ssm get-command-invocation …
+aws ec2 describe-instance-attribute --attribute userData --instance-id …     # no secrets
 ```
+
+Build history during the hardening pass: **#4** deployed the auth release,
+**#5** proved the rotated Jenkins credential and the HTTPS health check,
+**#6** re-verified the pipeline after the instances were stopped to clear
+user-data.
 
 ## Appendix B — Glossary
 

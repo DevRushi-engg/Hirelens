@@ -397,5 +397,6 @@ bootstrap scripts pull from Secrets Manager, never from inline values.
 - Headless Chrome against the live API → all pages, drawers, Copilot actions and exports render with zero console errors at 1440 px and 390 px.
 - Live ADK run → `gemini-3.5-flash-lite` produced validated intake, gates, evidence, verification and action JSON; rate-limited calls fall back cleanly.
 - `docker build` → tests pass inside the image.
-- `jenkins build shortlistos` → Checkout → Build image → Test → Push to ECR → Deploy via SSM, with the SSM invocation succeeding and the live health check passing afterwards.
-- `https://16.4.81.12.sslip.io` → valid Let's Encrypt certificate, HTTP redirects to HTTPS, login required for every `/api/*` call.
+- `jenkins build shortlistos` → **#4** deployed the auth release, **#5** proved the rotated deployer credential and the HTTPS health check, **#6** re-verified the pipeline after both hosts were stopped to clear user-data. All five stages green, SSM `Success`, edge health `200`.
+- `https://16.4.81.12.sslip.io` → valid Let's Encrypt certificate, HTTP redirects to HTTPS, `401` without a session, `429` + `Retry-After` on login abuse, `Secure`/`HttpOnly` cookie.
+- AWS hygiene → old operator and Jenkins access keys deleted, EC2 user-data on both hosts contains no secrets.
