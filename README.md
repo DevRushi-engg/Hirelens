@@ -155,7 +155,7 @@ frontend/
   src/types.ts       Mirrors backend/models.py field for field
 scripts/
   shortlistos-edge.sh       Idempotent HTTPS edge (Caddy + Let's Encrypt) setup
-  shortlistos-sg-update.sh  Keeps the Jenkins security group on the operator IP
+  shortlistos-admin.sh      Runs a command on either EC2 host via SSM (no SSH)
 tests/               55 offline tests (tools, API, agents, auth, rate limits, storage)
 Dockerfile           Multi-stage Node build + Python runtime, tests run in-image
 Jenkinsfile          Checkout → Build → Test → Push to ECR → Deploy via SSM
@@ -278,14 +278,15 @@ For AWS mode, pass the storage variables and the Gemini key as runtime environme
 | Secrets Manager | `shortlistos/gemini-api-key`, `shortlistos/admin-password`, `shortlistos/session-secret` |
 | App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, Elastic IP `16.4.81.12`, role `shortlistos-app-role` |
 | Edge | Caddy container `shortlistos-edge` on the app host, ports 80/443, reverse proxy to `172.17.0.1:8000` |
-| App security group | `shortlistos-app-sg` (443/80 public, 8000 from the Jenkins SG only, 22 restricted to the operator IP) |
-| Jenkins EC2 | `i-09bbaaae108b9c54b` at `http://43.205.57.136:8080` (dedicated Elastic IP, stable across restarts), Jenkins LTS on **JDK 21** + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
+| App security group | `shortlistos-app-sg` (443/80 public, 8000 from the Jenkins SG only, no public SSH) |
+| Jenkins EC2 | `i-09bbaaae108b9c54b`, UI at `https://43.205.57.136.sslip.io` (dedicated Elastic IP, stable across restarts; Caddy edge on 80/443 in front of `:8080`), Jenkins LTS on **JDK 21** + Docker + AWS CLI v2, role `shortlistos-jenkins-role`, security group `shortlistos-jenkins-sg` (80/443 public, no public SSH) |
 
 Verified against the live endpoint: `/health` reports `storage_mode: aws` with the Gemini model configured; the demo role was screened with the real ADK workflow in ~25 s; the three candidates are stored in DynamoDB with their PDFs in S3 (`resumes/<job_id>/<candidate_id>.pdf`); CSV, `.ics` and Copilot all respond; and the job, candidates and counts survive a `docker restart`.
 
 ### IAM and SSM
 
 - `shortlistos-app-role` (instance profile `shortlistos-app-profile`) grants S3 object access on the resume bucket, DynamoDB read/write on both tables, ECR pull on `shortlistos`, `secretsmanager:GetSecretValue` on the Gemini secret, and `AmazonSSMManagedInstanceCore`.
+- `shortlistos-jenkins-role` (instance profile `shortlistos-jenkins-profile`) grants `AmazonSSMManagedInstanceCore` only, so the CI host can be administered without an SSH port and without static keys.
 - The instance metadata hop limit is `2`, so the container picks up role credentials through IMDSv2 without any static keys in its environment.
 - The SSM agent reports `Online`, which is what the Jenkins deploy stage targets.
 - `shortlistos-jenkins` is a dedicated IAM user with ECR push, S3 deploy-script access, `ec2:DescribeInstances` and the SSM command API - stored only in Jenkins credentials as `shortlistos-aws`.
@@ -330,25 +331,31 @@ The script is idempotent, so re-running it after a reboot or a host change just 
 
 Sign in with the password in `shortlistos/admin-password` (Secrets Manager). The password is checked server-side and never shipped to the browser; the session is an `HttpOnly` cookie valid for 12 hours. Rotate by updating the secret and re-running the pipeline — the deploy script reads it fresh every time.
 
-### Operator IP changes
+### Admin access
 
-Operator-facing ports are pinned to the operator's current public IP: `8080` and
-`22` on `shortlistos-jenkins-sg`, and `22` on `shortlistos-app-sg`. Because home
-and mobile ISPs rotate that address, the workstation runs
-`scripts/shortlistos-sg-update.sh` (installed as `~/bin/shortlistos-sg-update.sh`)
-every five minutes via cron. It resolves `https://checkip.amazonaws.com`,
-authorizes the new `/32` (authorizing before revoking, so access is never lost
-mid-change), then removes stale `/32` rules. It never touches the public `80/443`
-edge or the Jenkins-only rule on `8000`.
-
-It is idempotent and logs one line per change to `~/.shortlistos-sg.log`:
+Neither instance accepts SSH from the internet. Both are managed through **AWS
+Systems Manager Session Manager**, which authenticates with IAM and rides the
+instances' outbound 443, so there is no port to pin and no key to leave lying
+around:
 
 ```bash
-~/bin/shortlistos-sg-update.sh
+./scripts/shortlistos-admin.sh app     'docker ps'
+./scripts/shortlistos-admin.sh jenkins 'sudo journalctl -u jenkins -n 50'
 ```
 
-Jenkins itself has a dedicated Elastic IP (`43.205.57.136`), so stopping and
-starting the CI host no longer changes its URL.
+This replaced an earlier design that pinned ports `22`/`8080` to "the operator's
+current public IP". That design failed in production: the operator network sits
+behind carrier-grade NAT and egresses from *several* addresses, so
+`checkip.amazonaws.com` reported one IP while the instance saw another, and
+access broke at random. Both hosts now report `PingStatus: Online` in SSM, and
+`22` was closed on both security groups.
+
+Jenkins itself is served like the app: a Caddy container terminates TLS on
+`443` and proxies to `127.0.0.1:8080`, so the UI is `https://43.205.57.136.sslip.io`
+with a valid Let's Encrypt certificate and the raw `8080` stays private.
+
+Jenkins has a dedicated Elastic IP (`43.205.57.136`), so stopping and starting
+the CI host does not change its URL.
 
 ---
 

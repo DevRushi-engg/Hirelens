@@ -438,7 +438,7 @@ git push main  ─────────▶ DevRushi-engg/Hirelens
                                  │  (Jenkins checks out main)
                                  ▼
                         Jenkins EC2  i-09bbaaae108b9c54b
-                        43.205.57.136 :8080 (EIP, operator IP only)
+                        43.205.57.136.sslip.io :443 (EIP, Caddy edge → :8080)
                         Docker: jenkins container
                           ├─ docker CLI → host Docker socket
                           ├─ AWS CLI v2 + credential `shortlistos-aws`
@@ -600,16 +600,20 @@ not automatically grant the app's runtime role.
 | Ingress | 443 | `0.0.0.0/0` | public HTTPS edge |
 | Ingress | 80 | `0.0.0.0/0` | ACME challenge + HTTP→HTTPS redirect |
 | Ingress | 8000 | `sg-0ccffbbf5fe591b35` | raw app port, Jenkins health checks only |
-| Ingress | 22 | operator IP `/32` | operator SSH, auto-updated by cron |
 | Egress | all | `0.0.0.0/0` | ECR pulls, S3, DynamoDB, Gemini, GitHub, Let's Encrypt |
+
+No ingress on `22`: the host is administered through SSM Session Manager.
 
 **`shortlistos-jenkins-sg` (`sg-0ccffbbf5fe591b35`)**
 
 | Direction | Port | Source/Dest | Note |
 | --- | --- | --- | --- |
-| Ingress | 8080 | operator IP `/32` | Jenkins UI, auto-updated by cron |
-| Ingress | 22 | operator IP `/32` | SSH, auto-updated |
+| Ingress | 443 | `0.0.0.0/0` | Caddy edge, Jenkins UI over HTTPS |
+| Ingress | 80 | `0.0.0.0/0` | ACME challenge + HTTP→HTTPS redirect |
 | Egress | all | `0.0.0.0/0` | GitHub, ECR, SSM, Docker Hub |
+
+`8080` and `22` are not exposed: Jenkins listens on the host loopback bridge and
+Caddy terminates TLS in front of it, exactly like the app.
 
 Security groups are stateful: return traffic is allowed automatically. There are
 no NACLs beyond the VPC default allow-all.
@@ -619,9 +623,24 @@ no NACLs beyond the VPC default allow-all.
 Both instances have one: `16.4.81.12` for the app and `43.205.57.136` for
 Jenkins. That keeps both URLs stable across stop/start — and it was required
 during this hardening pass, because clearing the bootstrap user-data meant
-stopping each instance. An operator cron job
-(`scripts/shortlistos-sg-update.sh`) keeps the operator-facing SG rules in sync
-with the laptop's current public IP.
+stopping each instance.
+
+### Admin access without SSH
+
+Both hosts carry an instance profile with `AmazonSSMManagedInstanceCore` and run
+the SSM agent, so `scripts/shortlistos-admin.sh` can run commands on either one:
+
+```bash
+./scripts/shortlistos-admin.sh app     'docker ps'
+./scripts/shortlistos-admin.sh jenkins 'sudo journalctl -u jenkins -n 50'
+```
+
+An earlier revision pinned ports `22`/`8080` to the operator's current public IP
+via a five-minute cron. It had to be removed: the operator network is behind
+carrier-grade NAT with several egress addresses, so the address reported by
+`checkip.amazonaws.com` was not the address the instance saw, and access would
+fail intermittently with no visible cause. IAM-authenticated SSM removes the
+whole class of problem — and the `22` rules were deleted from both groups.
 
 ---
 
@@ -768,10 +787,17 @@ Jenkinsfile always deploys the image it built. Alternatively, re-run
 ### Host access
 
 ```bash
-ssh -i ~/.ssh/ic-key ec2-user@43.205.57.136  # Jenkins
-# app host: port 22 is operator-IP restricted and the operator IP rotates, so use SSM
-aws ssm start-session --target i-07b8b04c0fb19d80b
+# Both hosts: IAM-authenticated, no SSH port, no IP allowlist.
+./scripts/shortlistos-admin.sh app     'docker ps'
+./scripts/shortlistos-admin.sh jenkins 'docker ps'
+# or an interactive shell:
+aws ssm start-session --profile shortlistos --target i-07b8b04c0fb19d80b
 ```
+
+The Jenkins controller is fronted by the same Caddy edge pattern as the app:
+`/opt/shortlistos-edge/Caddyfile` on the Jenkins host terminates TLS on 443 and
+reverse-proxies to `172.17.0.1:8080`, so the UI is
+`https://43.205.57.136.sslip.io` and `8080` never leaves the box.
 
 ### Edge troubleshooting
 
@@ -787,7 +813,9 @@ aws ssm start-session --target i-07b8b04c0fb19d80b
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Browser timeout | SG does not include your current IP | run `scripts/shortlistos-sg-update.sh` |
+| Browser timeout | wrong URL (port 8080 is closed) or Caddy container down | use `https://43.205.57.136.sslip.io`; check `docker ps` via `scripts/shortlistos-admin.sh jenkins` |
+| Certificate invalid for Jenkins | ACME challenge failed | `docker logs shortlistos-edge` on the Jenkins host; confirm 80/443 open in `shortlistos-jenkins-sg` |
+| SSM `PingStatus: None` | instance profile missing or agent not restarted after attaching it | `sudo systemctl restart amazon-ssm-agent` |
 | Container restart loop, "Java 21 required" | core outgrew JDK 17 image | rebuild on `lts-jdk21` |
 | Plugin build fails 404 | retired plugin in image | remove it from the Dockerfile |
 | `createItem` 500, `Failed to persist` | malformed XML (e.g. unclosed `</scm>`) | validate the XML |
@@ -805,7 +833,7 @@ aws ssm start-session --target i-07b8b04c0fb19d80b
 | API access | Password login → HMAC-signed `HttpOnly` cookie; every `/api/*` route returns `401` without it; fail-closed boot in AWS mode |
 | Abuse | Per-IP sliding window on login, screen, copilot, API; `429` + `Retry-After` |
 | Transport | HTTPS via Caddy + Let's Encrypt, HSTS, HTTP→HTTPS redirect, `Secure` cookie |
-| Network | Public 80/443 only; `8000` reachable only from the Jenkins SG; Jenkins 8080/22 pinned to the operator IP |
+| Network | Public 80/443 only on both hosts; `8000` reachable only from the Jenkins SG; no public SSH — admin access is IAM-authenticated SSM |
 | Secrets | Gemini key, recruiter password, session secret all in Secrets Manager, injected at deploy time; nothing in git or the image |
 | AWS runtime | Instance role via IMDSv2, no static keys in the container; role limited to one bucket, two tables, one repo, the `shortlistos/*` secrets |
 | Candidate PII | Private S3 (four public-access blocks, SSE-S3), private DynamoDB, PII redacted before the LLM in blind mode |
