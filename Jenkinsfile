@@ -8,7 +8,8 @@
 //   * an SSH-less EC2 target tagged Name=shortlistos-app with the SSM agent
 //   * a Jenkins credential of type "AWS Credentials" with id `shortlistos-aws`
 //   * the target instance role can pull ECR, read the deploy script from S3,
-//     read the Gemini secret and write DynamoDB/S3
+//     read the ShortlistOS secrets and write DynamoDB/S3
+//   * a running HTTPS edge (scripts/shortlistos-edge.sh) at EDGE_URL
 //
 // No secret, account id or key is stored in this file.
 // ---------------------------------------------------------------------------
@@ -27,6 +28,7 @@ pipeline {
     AWS_CREDENTIALS       = 'shortlistos-aws'
     ECR_REPO              = 'shortlistos'
     APP_TAG_NAME          = 'shortlistos-app'
+    EDGE_URL              = 'https://16.4.81.12.sslip.io'
     S3_BUCKET             = 'shortlistos-resumes-rushi-20261211'
     DYNAMO_JOBS_TABLE     = 'ShortlistOS_Jobs'
     DYNAMO_CANDIDATES_TABLE = 'ShortlistOS_Candidates'
@@ -118,11 +120,6 @@ pipeline {
               exit 1
             fi
 
-            PUBLIC_IP=$(aws ec2 describe-instances \
-              --region "$AWS_REGION" \
-              --filters "Name=tag:Name,Values=${APP_TAG_NAME}" "Name=instance-state-name,Values=running" \
-              --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
-
             # Render the remote script from placeholders, then upload it so the
             # SSM command stays a single, safely quoted line.
             cat > deploy-remote.sh <<'REMOTE'
@@ -168,6 +165,19 @@ docker run -d \
   "$IMAGE"
 
 docker image prune -f >/dev/null 2>&1 || true
+
+# Fail the deploy on the host itself if the new container cannot boot (for
+# example when a required secret is missing and the app refuses to start).
+for attempt in $(seq 1 20); do
+  if curl -fsS --max-time 3 http://127.0.0.1:8000/health >/dev/null; then
+    echo "Origin health: ok"
+    exit 0
+  fi
+  sleep 3
+done
+echo "Origin health check failed on the instance" >&2
+docker logs --tail 50 shortlistos >&2 || true
+exit 1
 REMOTE
 
             sed -i \
@@ -226,16 +236,16 @@ PARAMS
             fi
 
             for attempt in $(seq 1 24); do
-              if curl -fsS --max-time 5 "http://${PUBLIC_IP}:8000/health"; then
+              if curl -fsS --max-time 8 "${EDGE_URL}/health"; then
                 echo
-                echo "Deployed: http://${PUBLIC_IP}:8000"
+                echo "Deployed: ${EDGE_URL}"
                 exit 0
               fi
-              echo "Waiting for the container to become healthy (${attempt}/24)..."
+              echo "Waiting for the edge to become healthy (${attempt}/24)..."
               sleep 5
             done
 
-            echo "Health check timed out for ${PUBLIC_IP}" >&2
+            echo "Health check timed out for ${EDGE_URL}" >&2
             exit 1
           '''
         }
