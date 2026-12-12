@@ -2,8 +2,8 @@
 #
 # shortlistos-sg-update.sh
 #
-# Keeps the ShortlistOS Jenkins security group in sync with this machine's
-# current public IP, so http://65.1.92.30:8080 and SSH on :22 keep working
+# Keeps the ShortlistOS security groups in sync with this machine's current
+# public IP, so the Jenkins UI, Jenkins SSH and app-instance SSH keep working
 # when the ISP rotates the address.
 #
 # Design notes:
@@ -12,17 +12,24 @@
 #   * Idempotent: exits quietly when the current IP is already allowed.
 #   * flock prevents overlapping runs from cron.
 #   * Uses the dedicated "shortlistos" AWS CLI profile (~/.aws/credentials).
+#   * Only operator-facing ports are managed. The app's public 80/443 and the
+#     Jenkins-only rule on 8000 are never touched.
 #
 # Manual run:   ~/bin/shortlistos-sg-update.sh
 # Log:          ~/.shortlistos-sg.log
 #
 set -uo pipefail
 
-SG="sg-0ccffbbf5fe591b35"          # shortlistos-jenkins-sg
-PORTS=(8080 22)                    # Jenkins UI, SSH
 PROFILE="shortlistos"
 LOG="$HOME/.shortlistos-sg.log"
 LOCK="/tmp/shortlistos-sg-update.lock"
+
+# "<security-group-id>:<port>" pairs owned by the operator IP.
+SCOPES=(
+  "sg-0ccffbbf5fe591b35:8080"   # shortlistos-jenkins-sg - Jenkins UI
+  "sg-0ccffbbf5fe591b35:22"     # shortlistos-jenkins-sg - Jenkins SSH
+  "sg-0f2ce51f72125212e:22"     # shortlistos-app-sg     - app SSH
+)
 
 exec 9>"$LOCK"
 flock -n 9 || exit 0
@@ -38,30 +45,33 @@ CIDR="$CURRENT_IP/32"
 AWS=(aws --profile "$PROFILE" --region ap-south-1)
 
 changed=0
-for port in "${PORTS[@]}"; do
-  existing=$("${AWS[@]}" ec2 describe-security-groups --group-ids "$SG" --output json 2>>"$LOG" \
+for scope in "${SCOPES[@]}"; do
+  sg="${scope%%:*}"
+  port="${scope##*:}"
+
+  existing=$("${AWS[@]}" ec2 describe-security-groups --group-ids "$sg" --output json 2>>"$LOG" \
     | jq -r --argjson p "$port" \
         '.SecurityGroups[0].IpPermissions[]? | select(.FromPort == $p and .ToPort == $p) | .IpRanges[].CidrIp')
 
   if ! grep -qx "$CIDR" <<<"$existing"; then
-    if "${AWS[@]}" ec2 authorize-security-group-ingress --group-id "$SG" \
+    if "${AWS[@]}" ec2 authorize-security-group-ingress --group-id "$sg" \
          --protocol tcp --port "$port" --cidr "$CIDR" >>"$LOG" 2>&1; then
-      log "port $port: authorized $CIDR"
+      log "$sg port $port: authorized $CIDR"
       changed=1
     else
-      log "ERROR port $port: failed to authorize $CIDR"
+      log "ERROR $sg port $port: failed to authorize $CIDR"
       continue
     fi
   fi
 
   for old in $existing; do
     [ "$old" = "$CIDR" ] && continue
-    if "${AWS[@]}" ec2 revoke-security-group-ingress --group-id "$SG" \
+    if "${AWS[@]}" ec2 revoke-security-group-ingress --group-id "$sg" \
          --protocol tcp --port "$port" --cidr "$old" >>"$LOG" 2>&1; then
-      log "port $port: revoked stale $old"
+      log "$sg port $port: revoked stale $old"
       changed=1
     else
-      log "WARN port $port: could not revoke $old"
+      log "WARN $sg port $port: could not revoke $old"
     fi
   done
 done

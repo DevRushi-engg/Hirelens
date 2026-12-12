@@ -438,7 +438,7 @@ git push main  ─────────▶ DevRushi-engg/Hirelens
                                  │  (Jenkins checks out main)
                                  ▼
                         Jenkins EC2  i-09bbaaae108b9c54b
-                        65.1.92.30 :8080 (operator IP only)
+                        43.205.57.136 :8080 (EIP, operator IP only)
                         Docker: jenkins container
                           ├─ docker CLI → host Docker socket
                           ├─ AWS CLI v2 + credential `shortlistos-aws`
@@ -469,7 +469,7 @@ git push main  ─────────▶ DevRushi-engg/Hirelens
 | Internet gateway / route table | default VPC public route `0.0.0.0/0` |
 | App public address | Elastic IP `16.4.81.12` (`eipalloc-0a9ee03637564ca81`) |
 | App private IP | `172.31.3.117` |
-| Jenkins public address | `65.1.92.30` (auto-assigned, not an EIP) |
+| Jenkins public address | Elastic IP `43.205.57.136` (`eipalloc-03fda9a65ba39a257`) |
 | Jenkins private IP | `172.31.15.17` |
 
 Neither instance has a private-only subnet, NAT gateway or load balancer. That
@@ -600,7 +600,7 @@ not automatically grant the app's runtime role.
 | Ingress | 443 | `0.0.0.0/0` | public HTTPS edge |
 | Ingress | 80 | `0.0.0.0/0` | ACME challenge + HTTP→HTTPS redirect |
 | Ingress | 8000 | `sg-0ccffbbf5fe591b35` | raw app port, Jenkins health checks only |
-| Ingress | 22 | operator IP `/32` | operator SSH |
+| Ingress | 22 | operator IP `/32` | operator SSH, auto-updated by cron |
 | Egress | all | `0.0.0.0/0` | ECR pulls, S3, DynamoDB, Gemini, GitHub, Let's Encrypt |
 
 **`shortlistos-jenkins-sg` (`sg-0ccffbbf5fe591b35`)**
@@ -616,10 +616,12 @@ no NACLs beyond the VPC default allow-all.
 
 ### Elastic IP
 
-Only the app has one, so its URL is stable across stop/start. Jenkins uses an
-auto-assigned public IPv4, which changes if the instance is stopped and started.
-An operator cron job (`scripts/shortlistos-sg-update.sh`) keeps the Jenkins SG
-in sync with the laptop's current public IP.
+Both instances have one: `16.4.81.12` for the app and `43.205.57.136` for
+Jenkins. That keeps both URLs stable across stop/start — and it was required
+during this hardening pass, because clearing the bootstrap user-data meant
+stopping each instance. An operator cron job
+(`scripts/shortlistos-sg-update.sh`) keeps the operator-facing SG rules in sync
+with the laptop's current public IP.
 
 ---
 
@@ -766,7 +768,7 @@ Jenkinsfile always deploys the image it built. Alternatively, re-run
 ### Host access
 
 ```bash
-ssh -i ~/.ssh/ic-key ec2-user@65.1.92.30     # Jenkins
+ssh -i ~/.ssh/ic-key ec2-user@43.205.57.136  # Jenkins
 # app host: port 22 is operator-IP restricted and the operator IP rotates, so use SSM
 aws ssm start-session --target i-07b8b04c0fb19d80b
 ```
@@ -831,8 +833,8 @@ aws ssm start-session --target i-07b8b04c0fb19d80b
    the next hardening step; S3 is already encrypted at rest (SSE-S3).
 7. **Jenkins admin password is still in the container environment.** Visible to
    anyone who can run `docker inspect` on the Jenkins host.
-8. **Single AZ, single instance.** No redundancy; Jenkins loses its public IP on
-   stop/start (the app keeps its Elastic IP).
+8. **Single AZ, single instance.** No redundancy; either host going down is a
+   full outage for its role.
 9. **Manual pipeline trigger.** No GitHub webhook; a push does not deploy by itself.
 10. **No ECR lifecycle policy, no DynamoDB PITR, no S3 lifecycle.** Storage grows
     and there is no point-in-time recovery.
@@ -841,17 +843,13 @@ aws ssm start-session --target i-07b8b04c0fb19d80b
 
 ## M14. Cost and cleanup
 
----
-
-## M14. Cost and cleanup
-
 Running costs are dominated by:
 
 - 2 × `t3.small` EC2 instances (≈ $0.0208/h each in `ap-south-1`)
-- 1 Elastic IP attached to the app (billed hourly under current AWS pricing)
-- ECR storage (~130 MB per image × 4 tags)
+- 2 Elastic IPs (app + Jenkins; billed hourly under current AWS pricing)
+- ECR storage (~130 MB per image × 5 tags)
 - S3 (~tens of KB) and DynamoDB on-demand (negligible at demo volume)
-- Secrets Manager (~$0.40/secret/month)
+- Secrets Manager (~$0.40/secret/month × 3)
 - Data transfer out (small)
 
 Safe pause:
@@ -860,9 +858,9 @@ Safe pause:
 aws ec2 stop-instances --instance-ids i-07b8b04c0fb19d80b i-09bbaaae108b9c54b
 ```
 
-The app URL stays reserved by the Elastic IP. Stopping Jenkins does not affect
-the running app. Start again with `start-instances`; Jenkins may get a new
-public IP.
+Both URLs stay reserved by their Elastic IPs. Stopping Jenkins does not affect
+the running app. Start again with `start-instances`; the containers come back
+through their `--restart unless-stopped` policy.
 
 Full teardown (destructive) would delete the instances, EIP, ECR repo, S3
 bucket (including resumes), DynamoDB tables, Secrets Manager secret, IAM role/

@@ -279,7 +279,7 @@ For AWS mode, pass the storage variables and the Gemini key as runtime environme
 | App EC2 | `i-07b8b04c0fb19d80b`, `t3.small`, AL2023, tag `Name=shortlistos-app`, Elastic IP `16.4.81.12`, role `shortlistos-app-role` |
 | Edge | Caddy container `shortlistos-edge` on the app host, ports 80/443, reverse proxy to `172.17.0.1:8000` |
 | App security group | `shortlistos-app-sg` (443/80 public, 8000 from the Jenkins SG only, 22 restricted to the operator IP) |
-| Jenkins EC2 | `i-09bbaaae108b9c54b` at `http://65.1.92.30:8080`, Jenkins LTS on **JDK 21** + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
+| Jenkins EC2 | `i-09bbaaae108b9c54b` at `http://43.205.57.136:8080` (dedicated Elastic IP, stable across restarts), Jenkins LTS on **JDK 21** + Docker + AWS CLI v2, security group `shortlistos-jenkins-sg` (8080/22 restricted to the operator IP) |
 
 Verified against the live endpoint: `/health` reports `storage_mode: aws` with the Gemini model configured; the demo role was screened with the real ADK workflow in ~25 s; the three candidates are stored in DynamoDB with their PDFs in S3 (`resumes/<job_id>/<candidate_id>.pdf`); CSV, `.ics` and Copilot all respond; and the job, candidates and counts survive a `docker restart`.
 
@@ -332,11 +332,23 @@ Sign in with the password in `shortlistos/admin-password` (Secrets Manager). The
 
 ### Operator IP changes
 
-`shortlistos-jenkins-sg` admits SSH and 8080 only from the operator's current public IP. Because home and mobile ISPs rotate that address, the workstation runs `scripts/shortlistos-sg-update.sh` (installed as `~/bin/shortlistos-sg-update.sh`) every five minutes via cron. It resolves `https://checkip.amazonaws.com`, authorizes the new `/32` on ports 22 and 8080, then revokes stale ones — authorizing before revoking so access is never lost mid-change. It is idempotent and logs one line per change to `~/.shortlistos-sg.log`. Use the `shortlistos` AWS CLI profile (`~/.aws/credentials`) or run it manually:
+Operator-facing ports are pinned to the operator's current public IP: `8080` and
+`22` on `shortlistos-jenkins-sg`, and `22` on `shortlistos-app-sg`. Because home
+and mobile ISPs rotate that address, the workstation runs
+`scripts/shortlistos-sg-update.sh` (installed as `~/bin/shortlistos-sg-update.sh`)
+every five minutes via cron. It resolves `https://checkip.amazonaws.com`,
+authorizes the new `/32` (authorizing before revoking, so access is never lost
+mid-change), then removes stale `/32` rules. It never touches the public `80/443`
+edge or the Jenkins-only rule on `8000`.
+
+It is idempotent and logs one line per change to `~/.shortlistos-sg.log`:
 
 ```bash
 ~/bin/shortlistos-sg-update.sh
 ```
+
+Jenkins itself has a dedicated Elastic IP (`43.205.57.136`), so stopping and
+starting the CI host no longer changes its URL.
 
 ---
 
@@ -361,6 +373,19 @@ Sign in with the password in `shortlistos/admin-password` (Secrets Manager). The
 - The container runs as a non-root user and exposes only the application port.
 - Resume bytes are never logged; GitHub verification only reads public data and
   never blocks screening on failure.
+
+### Key rotation runbook
+
+| Secret | How to rotate | Effect |
+| --- | --- | --- |
+| Operator IAM key (`hirelens`) | `create-access-key` → update `~/.aws/credentials` (profile `shortlistos`) → `sts get-caller-identity` → `delete-access-key` | none; the app does not use it |
+| Jenkins deployer key (`shortlistos-jenkins`) | `create-access-key` → POST the new XML to `/credentials/store/system/domain/_/credential/shortlistos-aws/config.xml` → run a build → `delete-access-key` | next build uses the new key |
+| Recruiter password | update secret `shortlistos/admin-password` → re-run the pipeline | new password on the next container start |
+| Session secret | update secret `shortlistos/session-secret` → re-run the pipeline | every existing session is logged out |
+| Gemini API key | rotate in Google AI Studio → update secret `shortlistos/gemini-api-key` → re-run the pipeline | new key on the next container start |
+
+EC2 user-data on both instances has been cleared and must stay free of secrets:
+bootstrap scripts pull from Secrets Manager, never from inline values.
 
 ---
 
