@@ -316,7 +316,7 @@ Jenkins is provisioned and the pipeline job `shortlistos` exists (Pipeline scrip
 4. **Push to ECR** — resolves the account dynamically (no account id in git), creates the repo if missing, pushes `build-<n>` and `latest`.
 5. **Deploy via SSM** — renders a remote deploy script, uploads it to S3, sends an `AWS-RunShellScript` command to the instance tagged `Name=shortlistos-app`, pulls the image, fetches the Gemini key, recruiter password and session secret from Secrets Manager at runtime, restarts the container, and polls `http://<instance>:8000/health` until healthy.
 
-Deploy via SSM reported `SSM status: Success`, and the pipeline's health check printed `Deployed: http://16.4.81.12:8000`. Rollbacks are a re-run of an earlier build number; the previous image tag remains in ECR.
+Deploy via SSM reported `SSM status: Success`, and the pipeline's health check printed `Deployed: https://16.4.81.12.sslip.io`. Rollbacks are a re-run of an earlier build number; the previous image tag remains in ECR.
 
 ### HTTPS edge and login
 
