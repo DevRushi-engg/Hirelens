@@ -285,6 +285,14 @@ Jenkins is provisioned and the pipeline job `shortlistos` exists (Pipeline scrip
 
 Deploy via SSM reported `SSM status: Success`, and the pipeline's health check printed `Deployed: http://16.4.81.12:8000`. Rollbacks are a re-run of an earlier build number; the previous image tag remains in ECR.
 
+### Operator IP changes
+
+`shortlistos-jenkins-sg` admits SSH and 8080 only from the operator's current public IP. Because home and mobile ISPs rotate that address, the workstation runs `~/bin/shortlistos-sg-update.sh` every five minutes via cron. It resolves `https://checkip.amazonaws.com`, authorizes the new `/32` on ports 22 and 8080, then revokes stale ones — authorizing before revoking so access is never lost mid-change. It is idempotent and logs one line per change to `~/.shortlistos-sg.log`. Use the `shortlistos` AWS CLI profile (`~/.aws/credentials`) or run it manually:
+
+```bash
+~/bin/shortlistos-sg-update.sh
+```
+
 ---
 
 ## Security
