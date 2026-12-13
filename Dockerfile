@@ -2,10 +2,6 @@
 # ---------------------------------------------------------------------------
 # ShortlistOS production image
 #
-# Stage 1 builds the React SPA. Stage 2 installs the Python dependencies,
-# runs the offline test suite inside the image, and serves the SPA and the API
-# from one Uvicorn process on port 8000.
-# ---------------------------------------------------------------------------
 
 FROM node:22-alpine AS frontend
 WORKDIR /app/frontend
