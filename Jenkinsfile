@@ -2,17 +2,6 @@
 // ShortlistOS delivery pipeline
 //
 // Five stages: Checkout -> Build image -> Test -> Push to ECR -> Deploy via SSM
-//
-// Prerequisites on the Jenkins controller/agent:
-//   * Docker Engine and the AWS CLI v2 on PATH
-//   * an SSH-less EC2 target tagged Name=shortlistos-app with the SSM agent
-//   * a Jenkins credential of type "AWS Credentials" with id `shortlistos-aws`
-//   * the target instance role can pull ECR, read the deploy script from S3,
-//     read the ShortlistOS secrets and write DynamoDB/S3
-//   * a running HTTPS edge (scripts/shortlistos-edge.sh) at EDGE_URL
-//
-// No secret, account id or key is stored in this file.
-// ---------------------------------------------------------------------------
 
 pipeline {
   agent any
